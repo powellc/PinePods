@@ -1,0 +1,253 @@
+name: Build Deploy Bundle
+
+# Builds the self-contained Linux deploy bundle used by the homelab Ansible
+# role (secstate/homelab roles/pinepods_linux):
+#
+#   bin/pinepods-api          static musl Rust API
+#   bin/gpodder-api           static Go gpodder server
+#   web/                      Yew/Trunk web build
+#   translations/             runtime translation JSON
+#   startup/, database_functions/   migration runner and migrations
+#   VERSION
+#
+# Push a `bundle-v*` tag to publish the tarballs as GitHub release assets, or
+# run the workflow by hand. Manual runs only publish when `publish` is true.
+#
+# Releases created here must not trigger the Docker Hub workflow. A release
+# created with the workflow GITHUB_TOKEN does not start another workflow run,
+# so docker-publish.yml stays asleep unless a human publishes a release.
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "bundle-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label (defaults to rust-api/Cargo.toml)"
+        required: false
+        type: string
+      publish:
+        description: "Create or update the GitHub release with the bundle"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: deploy-bundle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and release tag
+        id: version
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            VERSION="${REF_NAME#bundle-v}"
+          elif [ -n "${VERSION_INPUT}" ]; then
+            VERSION="${VERSION_INPUT}"
+          else
+            VERSION=$(grep -m1 '^version' rust-api/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          if [ -z "${VERSION}" ]; then
+            echo "Could not resolve a version" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=bundle-v${VERSION}" >> "$GITHUB_OUTPUT"
+
+  web:
+    name: Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain with the wasm target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache the web build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+
+      - name: Trunk is installed
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Web UI is built
+        working-directory: web
+        env:
+          RUSTFLAGS: '--cfg=web_sys_unstable_apis --cfg getrandom_backend="wasm_js"'
+        run: trunk build --release
+
+      - name: Web UI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  api:
+    name: API binaries (Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static musl pinepods-api
+        run: |
+          set -e
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src" -w /src -e OPENSSL_STATIC=1 rust:alpine sh -c '
+            set -e
+            apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static
+            cargo build --release --manifest-path rust-api/Cargo.toml
+            strip rust-api/target/release/pinepods-api
+            cp rust-api/target/release/pinepods-api /src/dist/pinepods-api
+          '
+
+      - name: Smoke test (offline OpenAPI dump)
+        run: ./dist/pinepods-api --dump-openapi /tmp/openapi.json
+
+      - name: Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: gpodder-api/go.mod
+          cache-dependency-path: gpodder-api/go.sum
+
+      - name: gpodder-api is built
+        working-directory: gpodder-api
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: go build -ldflags="-s -w" -o ../dist/gpodder-api ./cmd/server/
+
+      - name: API binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-${{ matrix.arch }}
+          path: |
+            dist/pinepods-api
+            dist/gpodder-api
+          if-no-files-found: error
+
+  bundle:
+    name: Bundle (Linux ${{ matrix.arch }})
+    needs: [prepare, web, api]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Web UI download
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: artifacts/web
+
+      - name: API binaries download
+        uses: actions/download-artifact@v4
+        with:
+          name: api-${{ matrix.arch }}
+          path: artifacts/bin
+
+      - name: Assemble and checksum the bundle
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          PACKAGE="pinepods-${VERSION}"
+          STAGE="stage/${PACKAGE}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/translations" dist
+
+          install -m 0755 artifacts/bin/pinepods-api "${STAGE}/bin/pinepods-api"
+          install -m 0755 artifacts/bin/gpodder-api "${STAGE}/bin/gpodder-api"
+          cp -a artifacts/web/. "${STAGE}/web/"
+          cp -a web/src/translations/. "${STAGE}/translations/"
+          cp -a startup "${STAGE}/startup"
+          cp -a database_functions "${STAGE}/database_functions"
+          find "${STAGE}" -name __pycache__ -type d -prune -exec rm -rf {} +
+          printf '%s\n' "${VERSION}" > "${STAGE}/VERSION"
+
+          test -x "${STAGE}/bin/pinepods-api"
+          test -x "${STAGE}/bin/gpodder-api"
+          test -f "${STAGE}/web/index.html"
+          test -f "${STAGE}/startup/setup_database_new.py"
+          test -f "${STAGE}/translations/en.json"
+
+          tar -czf "dist/pinepods-${VERSION}-linux-${ARCH}.tar.gz" -C stage "${PACKAGE}"
+          (cd dist && sha256sum "pinepods-${VERSION}-linux-${ARCH}.tar.gz" \
+            > "pinepods-${VERSION}-linux-${ARCH}.tar.gz.sha256")
+
+      - name: Bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinepods-bundle-${{ matrix.arch }}
+          path: dist/pinepods-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [prepare, bundle]
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Bundle downloads
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pinepods-bundle-*
+          path: dist
+          merge-multiple: true
+
+      - name: Release is created or updated
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${REPO}" \
+              --title "PinePods deploy bundle ${VERSION}" \
+              --notes "Static Linux deploy bundle for PinePods ${VERSION}. Used by the homelab Ansible role."
+          fi
+          gh release upload "${TAG}" dist/* --repo "${REPO}" --clobber
+          ls -l dist
