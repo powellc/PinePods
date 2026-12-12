@@ -11,7 +11,7 @@ use crate::components::episode_list_item::{DragCallbacks, EpisodeListItem};
 use crate::requests::episode::Episode;
 
 use crate::requests::pod_req::{self, PodcastResponseExtra, QueuedEpisodesResponse};
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use wasm_bindgen::JsCast;
 use web_sys::{window, DragEvent, HtmlElement};
 use yew::prelude::*;
@@ -148,24 +148,6 @@ pub fn queue() -> Html {
                                     });
                                     state.completed_episodes = completed_episode_ids;
                                 });
-
-                                // Fetch local episode IDs for Tauri mode
-                                #[cfg(not(feature = "server_build"))]
-                                {
-                                    wasm_bindgen_futures::spawn_local(async move {
-                                        if let Ok(mut local_episodes) =
-                                            crate::pages::downloads_tauri::fetch_local_episodes()
-                                                .await
-                                        {
-                                            Dispatch::<EpisodeStatusState>::global().reduce_mut(move |state| {
-                                                state.downloaded_episodes.clear_local();
-                                                for ep in local_episodes.drain(..) {
-                                                    state.downloaded_episodes.push_local(ep);
-                                                }
-                                            });
-                                        }
-                                    });
-                                }
 
                                 loading_ep.set(false);
                                 // web_sys::console::log_1(&format!("State after update: {:?}", state).into()); // Log state after update

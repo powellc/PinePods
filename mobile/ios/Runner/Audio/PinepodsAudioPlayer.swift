@@ -11,6 +11,9 @@ class PinepodsAudioPlayer: NSObject {
     private var playerItem: AVPlayerItem?
     private var eventSink: FlutterEventSink?
     private var timeObserver: Any?
+    // Fires as playback reaches the start of a skip range, so it is skipped as
+    // it begins rather than at the next 1s tick.
+    private var skipBoundaryObserver: Any?
     private var remoteCommandManager: RemoteCommandManager?
     private var nowPlayingManager: NowPlayingManager?
 
@@ -28,6 +31,25 @@ class PinepodsAudioPlayer: NSObject {
     // time observer. Times are in seconds.
     private var skipSilenceEnabled = false
     private var skipSegments: [(start: Double, end: Double)] = []
+    // A skip seek still running, the range it last skipped and when, and ranges given up on
+    // because the playhead landed back inside them (a stream that can't seek there).
+    private var skipSeekInFlight = false
+    private var lastSkippedIndex: Int?
+    private var lastSkipTime: TimeInterval = 0
+    private var abandonedSkipIndices = Set<Int>()
+    private var playbackIntent = PlaybackIntent()
+
+    // The last playEpisode request, so play() can rebuild a failed item, and
+    // whether its asset is still loading (so play() doesn't restart that load).
+    private var lastRequest: (url: String, isLocal: Bool)?
+    private var loadInFlight = false
+
+    // Last healthy playhead (ms), used as the resume point when rebuilding.
+    private var lastKnownPositionMs = 0
+
+    // The item stopped mid-stream (network loss) while still reporting ready;
+    // play() rebuilds it rather than resuming a dead item.
+    private var itemFailedMidStream = false
 
     init(eventSink: FlutterEventSink?) {
         self.eventSink = eventSink
@@ -59,11 +81,6 @@ class PinepodsAudioPlayer: NSObject {
             setupRemoteCommands()
         }
 
-        // Send status to Flutter for debugging
-        sendEvent([
-            "type": "log",
-            "message": "Setup complete - nowPlayingManager:\(nowPlayingManager != nil), remoteCommandManager:\(remoteCommandManager != nil)"
-        ])
     }
 
     deinit {
@@ -75,44 +92,63 @@ class PinepodsAudioPlayer: NSObject {
     private func setupAudioSession() {
         guard !isAudioSessionConfigured else { return }
 
+        // .allowBluetooth (HFP) is only valid for record categories; with
+        // .playback it can fail with OSStatus -50.
         do {
-            let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(
+            try AVAudioSession.sharedInstance().setCategory(
                 .playback,
                 mode: .spokenAudio,
-                options: [.allowBluetooth, .allowAirPlay, .allowBluetoothA2DP]
+                options: [.allowAirPlay, .allowBluetoothA2DP]
             )
-            try audioSession.setActive(true)
             isAudioSessionConfigured = true
             NSLog("[PinepodsAudioPlayer] Audio session configured successfully")
         } catch {
             NSLog("[PinepodsAudioPlayer] Failed to configure audio session: \(error)")
             sendError(code: -1, message: "Failed to configure audio session: \(error.localizedDescription)")
         }
+        activateAudioSession()
+    }
+
+    /// Activation can fail at launch in the background and the system
+    /// deactivates the session on interruptions, so it is retried before
+    /// every resume rather than only once at setup.
+    @discardableResult
+    private func activateAudioSession() -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            return true
+        } catch {
+            NSLog("[PinepodsAudioPlayer] Could not activate audio session: \(error)")
+            return false
+        }
     }
 
     private func setupPlayer() {
         guard !isPlayerSetup else { return }
 
-        player = AVPlayer()
-        player?.automaticallyWaitsToMinimizeStalling = true
-
-        // Observe player status
-        player?.addObserver(self, forKeyPath: #keyPath(AVPlayer.timeControlStatus), options: [.new], context: &playerContext)
-        player?.addObserver(self, forKeyPath: #keyPath(AVPlayer.rate), options: [.new], context: &playerContext)
-
-        // Setup periodic time observer for position updates (every 1s; battery)
-        let interval = CMTime(seconds: 1.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        timeObserver = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            self?.applySilenceSkipIfNeeded(at: time.seconds)
-            self?.sendPlaybackStateEvent()
-        }
+        makePlayer()
 
         // Setup notification for playback end
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(playerDidFinishPlaying),
             name: .AVPlayerItemDidPlayToEndTime,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(playerItemFailedToPlayToEnd),
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: nil
+        )
+
+        // A media services reset invalidates every AVPlayer; without rebuilding,
+        // play stays dead until the app is relaunched.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset),
+            name: AVAudioSession.mediaServicesWereResetNotification,
             object: nil
         )
 
@@ -136,6 +172,47 @@ class PinepodsAudioPlayer: NSObject {
         NSLog("[PinepodsAudioPlayer] Player setup complete")
     }
 
+    private func makePlayer() {
+        let player = AVPlayer()
+        player.automaticallyWaitsToMinimizeStalling = true
+
+        // Observe player status
+        player.addObserver(self, forKeyPath: #keyPath(AVPlayer.timeControlStatus), options: [.new], context: &playerContext)
+        player.addObserver(self, forKeyPath: #keyPath(AVPlayer.rate), options: [.new], context: &playerContext)
+
+        // Setup periodic time observer for position updates (every 1s; battery)
+        let interval = CMTime(seconds: 1.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            if time.isValid && !time.isIndefinite && time.seconds > 0 {
+                self?.lastKnownPositionMs = Int(time.seconds * 1000)
+            }
+            self?.applySilenceSkipIfNeeded(at: time.seconds)
+            self?.sendPlaybackStateEvent(updateNowPlaying: false)
+        }
+        self.player = player
+    }
+
+    private func tearDownPlayer() {
+        guard let player = player else { return }
+        if let observer = timeObserver {
+            player.removeTimeObserver(observer)
+            timeObserver = nil
+        }
+        if let observer = skipBoundaryObserver {
+            player.removeTimeObserver(observer)
+            skipBoundaryObserver = nil
+        }
+        player.removeObserver(self, forKeyPath: #keyPath(AVPlayer.timeControlStatus), context: &playerContext)
+        player.removeObserver(self, forKeyPath: #keyPath(AVPlayer.rate), context: &playerContext)
+        if let item = playerItem {
+            item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), context: &itemContext)
+            playerItem = nil
+        }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        self.player = nil
+    }
+
     private func setupRemoteCommands() {
         guard !isRemoteCommandsSetup else { return }
 
@@ -157,21 +234,7 @@ class PinepodsAudioPlayer: NSObject {
     private func cleanup() {
         NSLog("[PinepodsAudioPlayer] Cleaning up...")
 
-        if let observer = timeObserver {
-            player?.removeTimeObserver(observer)
-            timeObserver = nil
-        }
-
-        // Safely remove observers
-        if player != nil {
-            player?.removeObserver(self, forKeyPath: #keyPath(AVPlayer.timeControlStatus), context: &playerContext)
-            player?.removeObserver(self, forKeyPath: #keyPath(AVPlayer.rate), context: &playerContext)
-        }
-
-        if playerItem != nil {
-            playerItem?.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), context: &itemContext)
-        }
-
+        tearDownPlayer()
         NotificationCenter.default.removeObserver(self)
 
         // Stop receiving remote control events
@@ -179,10 +242,6 @@ class PinepodsAudioPlayer: NSObject {
 
         // Clear now playing info
         nowPlayingManager?.clearNowPlaying()
-
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
-        player = nil
 
         remoteCommandManager = nil
         nowPlayingManager = nil
@@ -210,7 +269,11 @@ class PinepodsAudioPlayer: NSObject {
         switch item.status {
         case .readyToPlay:
             NSLog("[PinepodsAudioPlayer] Player item ready to play")
-            sendEvent(["type": "log", "message": "Player ready to play"])
+            loadInFlight = false
+            let seconds = CMTimeGetSeconds(item.duration)
+            if seconds.isFinite && seconds > 0 {
+                nowPlayingManager?.updateDuration(seconds)
+            }
             sendPlaybackStateEvent()
         case .failed:
             var errorMessage = "Unknown error"
@@ -246,7 +309,10 @@ class PinepodsAudioPlayer: NSObject {
             }
 
             NSLog("[PinepodsAudioPlayer] Player item failed: \(errorMessage)")
-            sendEvent(["type": "log", "message": "Playback error: \(errorMessage)"])
+            loadInFlight = false
+            // A failed item left at rate 1 keeps reporting "buffering", which would
+            // replace the error state and spin forever.
+            player?.pause()
             sendError(code: errorCode, message: "Playback failed: \(errorMessage)")
         case .unknown:
             NSLog("[PinepodsAudioPlayer] Player item status unknown")
@@ -264,6 +330,45 @@ class PinepodsAudioPlayer: NSObject {
         ])
     }
 
+    @objc private func playerItemFailedToPlayToEnd(notification: Notification) {
+        let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let item = notification.object as? AVPlayerItem,
+                  item === self.playerItem else { return }
+            NSLog("[PinepodsAudioPlayer] Item failed to play to end: \(error?.localizedDescription ?? "unknown")")
+            self.itemFailedMidStream = true
+            self.player?.pause()
+            self.sendError(code: error?.code ?? -2,
+                           message: "Playback stopped: \(error?.localizedDescription ?? "the stream ended early")")
+        }
+    }
+
+    /// Rebuild the player and audio session, then reload the episode at the
+    /// last playhead, playing only if playback was wanted before the reset.
+    @objc private func handleMediaServicesReset() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            NSLog("[PinepodsAudioPlayer] Media services were reset, rebuilding player")
+            let wasPlaying = self.playbackIntent.canPlay
+            let skip = (enabled: self.skipSilenceEnabled, segments: self.skipSegments)
+            self.tearDownPlayer()
+            self.loadInFlight = false
+            self.isAudioSessionConfigured = false
+            self.setupAudioSession()
+            self.makePlayer()
+
+            guard let request = self.lastRequest else {
+                self.sendEvent(["type": "playbackState", "state": "stopped", "position": 0,
+                                "bufferedPosition": 0, "duration": 0, "speed": 0])
+                return
+            }
+            self.playEpisode(url: request.url, startPosition: self.lastKnownPositionMs,
+                             isLocal: request.isLocal, metadata: self.currentMetadata)
+            if !wasPlaying { self.pause() }
+            self.setSkipSegments(enabled: skip.enabled, segments: skip.segments)
+        }
+    }
+
     @objc private func handleInterruption(notification: Notification) {
         guard let userInfo = notification.userInfo,
               let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -274,16 +379,15 @@ class PinepodsAudioPlayer: NSObject {
         switch type {
         case .began:
             NSLog("[PinepodsAudioPlayer] Audio interruption began (phone call, Siri, etc.)")
-            pause()
+            playbackIntent.interruptionBegan()
+            player?.pause()
+            updateNowPlayingPlaybackInfo()
 
         case .ended:
-            guard let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else {
-                return
-            }
+            let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            if options.contains(.shouldResume) {
-                NSLog("[PinepodsAudioPlayer] Audio interruption ended - should resume available")
-                // Don't auto-resume for podcasts - let user decide
+            if playbackIntent.interruptionEnded(shouldResume: options.contains(.shouldResume)) {
+                if activateAudioSession() { resumeRequestedPlayback() } else { pause() }
             }
 
         @unknown default:
@@ -314,16 +418,14 @@ class PinepodsAudioPlayer: NSObject {
         self.eventSink = sink
     }
 
-    func playEpisode(url: String, startPosition: Int, isLocal: Bool, metadata: [String: Any]?) {
-        NSLog("[PinepodsAudioPlayer] playEpisode called")
-        NSLog("[PinepodsAudioPlayer] URL: \(url)")
-        NSLog("[PinepodsAudioPlayer] startPosition: \(startPosition)ms, isLocal: \(isLocal)")
-
-        // Send URL info to Flutter for debugging
-        sendEvent([
-            "type": "log",
-            "message": "playEpisode URL: \(url.prefix(100))..."
-        ])
+    func playEpisode(url: String, startPosition: Int, isLocal: Bool, metadata: [String: Any]?, speed: Float? = nil) {
+        let generation = playbackIntent.beginEpisode()
+        player?.pause()
+        lastRequest = (url: url, isLocal: isLocal)
+        lastKnownPositionMs = startPosition
+        loadInFlight = true
+        if let speed = speed { playbackIntent.setRate(speed) }
+        NSLog("[PinepodsAudioPlayer] playEpisode: \(url), startPosition: \(startPosition)ms, isLocal: \(isLocal)")
 
         // CRITICAL: Ensure all components are set up before playback
         // This prevents issues where now playing info isn't displayed
@@ -332,7 +434,7 @@ class PinepodsAudioPlayer: NSObject {
         // Clear any silence-skip ranges from the previous episode; the Dart layer
         // re-supplies them (or disables) via setSkipSegments after load.
         skipSilenceEnabled = false
-        skipSegments = []
+        setSkipRanges([])
 
         self.currentMetadata = metadata
 
@@ -345,7 +447,6 @@ class PinepodsAudioPlayer: NSObject {
             } else {
                 audioUrl = URL(fileURLWithPath: url)
             }
-            NSLog("[PinepodsAudioPlayer] Using local file URL: \(audioUrl?.absoluteString ?? "nil")")
         } else {
             // For remote URLs, try creating URL directly first
             // Only attempt encoding if direct creation fails
@@ -358,19 +459,13 @@ class PinepodsAudioPlayer: NSObject {
                     NSLog("[PinepodsAudioPlayer] URL required encoding")
                 }
             }
-            NSLog("[PinepodsAudioPlayer] Using remote URL: \(audioUrl?.absoluteString ?? "nil")")
         }
 
         guard let finalUrl = audioUrl else {
             NSLog("[PinepodsAudioPlayer] Invalid URL: \(url)")
-            sendEvent(["type": "log", "message": "ERROR: Invalid URL - could not parse"])
+            loadInFlight = false
             sendError(code: -1, message: "Invalid URL")
             return
-        }
-
-        // Remove observer from previous item
-        if let oldItem = playerItem {
-            oldItem.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), context: &itemContext)
         }
 
         // Create asset with options for better streaming support
@@ -385,132 +480,113 @@ class PinepodsAudioPlayer: NSObject {
             ]
         }
 
-        NSLog("[PinepodsAudioPlayer] Creating AVURLAsset with URL: \(finalUrl.absoluteString)")
         let asset = AVURLAsset(url: finalUrl, options: assetOptions.isEmpty ? nil : assetOptions)
 
-        // Check if the asset is playable before proceeding
-        NSLog("[PinepodsAudioPlayer] Loading asset keys...")
-        sendEvent(["type": "log", "message": "Loading asset for playback..."])
-
-        // Load asset asynchronously to avoid blocking
-        asset.loadValuesAsynchronously(forKeys: ["playable", "duration"]) { [weak self] in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-
-                var error: NSError?
-                let playableStatus = asset.statusOfValue(forKey: "playable", error: &error)
-
-                if playableStatus == .failed {
-                    let errorMsg = error?.localizedDescription ?? "Unknown error"
-                    NSLog("[PinepodsAudioPlayer] Asset failed to load: \(errorMsg)")
-                    self.sendEvent(["type": "log", "message": "Asset load failed: \(errorMsg)"])
-                    self.sendError(code: -3, message: "Failed to load audio: \(errorMsg)")
-                    return
-                }
-
-                if playableStatus == .loaded {
-                    if !asset.isPlayable {
-                        NSLog("[PinepodsAudioPlayer] Asset is not playable")
-                        self.sendEvent(["type": "log", "message": "ERROR: Asset is not playable"])
-                        self.sendError(code: -4, message: "Audio format not supported")
-                        return
-                    }
-                }
-
-                NSLog("[PinepodsAudioPlayer] Asset loaded, creating player item...")
-                self.sendEvent(["type": "log", "message": "Asset loaded successfully, starting playback..."])
-
-                self.continuePlayback(asset: asset, startPosition: startPosition, metadata: metadata)
-            }
-        }
+        // Hand the asset straight to the player. Loading "duration" up front can
+        // read a large part of a remote MP3 before anything plays; load failures
+        // and unplayable formats surface through the item's status instead.
+        continuePlayback(asset: asset, startPosition: startPosition, isLocal: isLocal,
+                         metadata: metadata, generation: generation)
     }
 
-    private func continuePlayback(asset: AVURLAsset, startPosition: Int, metadata: [String: Any]?) {
+    private func continuePlayback(asset: AVURLAsset, startPosition: Int, isLocal: Bool,
+                                  metadata: [String: Any]?, generation: UInt64) {
+        if let oldItem = playerItem {
+            oldItem.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), context: &itemContext)
+        }
+        itemFailedMidStream = false
         playerItem = AVPlayerItem(asset: asset)
 
         // Configure buffering for streaming
-        playerItem?.preferredForwardBufferDuration = 180  // 3 min forward buffer
+        // About ten minutes ahead, so playback rides out a dead zone (~10 MB of audio).
+        playerItem?.preferredForwardBufferDuration = 600
         playerItem?.canUseNetworkResourcesForLiveStreamingWhilePaused = true
 
         // Observe player item status
         playerItem?.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), options: [.new], context: &itemContext)
 
+        // A file on disk has nothing to stall on, so start it immediately.
+        player?.automaticallyWaitsToMinimizeStalling = !isLocal
         player?.replaceCurrentItem(with: playerItem)
 
-        // Set up now playing info BEFORE starting playback
-        // Use playbackRate 1.0 to indicate we're about to play (not 0 which indicates paused)
         if let meta = metadata {
             let title = meta["title"] as? String ?? "Unknown"
             let artist = meta["artist"] as? String ?? "Unknown"
             let artworkUrl = meta["artwork"] as? String
-            // Prefer the real asset duration (the "duration" key was just loaded
-            // above) over the metadata duration. The metadata duration's unit has
-            // historically been unreliable across play sources (PinepodsEpisode vs
-            // queue/resume from the DB), which produced a wildly inflated lock
-            // screen length. Fall back to metadata only if the asset duration
-            // isn't known yet (e.g. live/indefinite streams).
-            let assetSeconds = CMTimeGetSeconds(asset.duration)
-            let metaSeconds = (meta["duration"] as? Int).map { Double($0) / 1000.0 } ?? 0
-            let duration = (assetSeconds.isFinite && assetSeconds > 0) ? assetSeconds : metaSeconds
+            // The item's real length replaces this once it's ready to play.
+            let duration = (meta["duration"] as? Int).map { Double($0) / 1000.0 } ?? 0
             let elapsed = Double(startPosition) / 1000.0
 
-            NSLog("[PinepodsAudioPlayer] Setting Now Playing: title='\(title)', artist='\(artist)', duration=\(duration)s, elapsed=\(elapsed)s")
-            NSLog("[PinepodsAudioPlayer] nowPlayingManager is \(nowPlayingManager != nil ? "available" : "NIL!")")
-
-            if let npm = nowPlayingManager {
-                npm.updateNowPlaying(
-                    title: title,
-                    artist: artist,
-                    artworkUrl: artworkUrl,
-                    duration: duration,
-                    playbackRate: 1.0,  // Set to 1.0 since we're about to play
-                    elapsedTime: elapsed
-                )
-                NSLog("[PinepodsAudioPlayer] Now Playing info set successfully")
-
-                // Send confirmation to Flutter
-                sendEvent([
-                    "type": "log",
-                    "message": "Now Playing set: '\(title)' by '\(artist)'"
-                ])
-            } else {
-                NSLog("[PinepodsAudioPlayer] ERROR: nowPlayingManager is nil!")
-                sendEvent([
-                    "type": "log",
-                    "message": "ERROR: nowPlayingManager is nil, cannot set Now Playing info"
-                ])
-            }
+            nowPlayingManager?.updateNowPlaying(
+                title: title,
+                artist: artist,
+                artworkUrl: artworkUrl,
+                duration: duration,
+                playbackRate: player?.rate ?? 0,
+                elapsedTime: elapsed
+            )
         } else {
             NSLog("[PinepodsAudioPlayer] WARNING: No metadata provided for Now Playing")
-            sendEvent([
-                "type": "log",
-                "message": "WARNING: No metadata for Now Playing"
-            ])
         }
 
-        // Seek to start position if needed
+        // Seek to start position if needed. An exact seek into a remote MP3 can
+        // mean reading far into the file; a second early is fine for a resume.
         if startPosition > 0 {
             let time = CMTime(value: CMTimeValue(startPosition), timescale: 1000)
-            player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                if finished {
-                    NSLog("[PinepodsAudioPlayer] Seeked to start position: \(startPosition)ms")
+            let before = isLocal ? CMTime.zero : CMTime(seconds: 1, preferredTimescale: 1000)
+            player?.seek(to: time, toleranceBefore: before, toleranceAfter: .zero) { [weak self] finished in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.playbackIntent.completeLoad(generation: generation)
+                    if finished && self.playbackIntent.canStart(generation: generation) {
+                        self.resumeRequestedPlayback()
+                    }
                 }
-                self?.player?.play()
-                // Update now playing info again after playback starts
-                self?.updateNowPlayingPlaybackInfo()
             }
         } else {
-            player?.play()
-            // Update now playing info after playback starts
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.updateNowPlayingPlaybackInfo()
-            }
+            playbackIntent.completeLoad(generation: generation)
+            resumeRequestedPlayback()
         }
     }
 
+    /// No item, or one that failed (at load or mid-stream), so it can't resume.
+    private var currentItemUnusable: Bool {
+        guard let item = player?.currentItem else { return true }
+        return item.status == .failed || itemFailedMidStream
+    }
+
     func play() {
-        NSLog("[PinepodsAudioPlayer] play")
+        // A failed (or cleared) item, or a load that never finished, can't
+        // resume; rebuild it from the last request at the last known position
+        // instead of silently doing nothing.
+        if let request = lastRequest,
+           (!loadInFlight && currentItemUnusable) || playbackIntent.loadStalled() {
+            NSLog("[PinepodsAudioPlayer] play: current item unusable or stalled, reloading")
+            playEpisode(url: request.url, startPosition: lastKnownPositionMs,
+                        isLocal: request.isLocal, metadata: currentMetadata)
+            return
+        }
+        playbackIntent.play()
+        resumeRequestedPlayback()
+    }
+
+    /// A headset or remote play/pause toggle. See PlaybackIntent.toggleShouldPause.
+    func togglePlayPause() {
+        let itemUsable = !currentItemUnusable
+        let transportActive = player.map { $0.timeControlStatus != .paused } ?? false
+        if playbackIntent.toggleShouldPause(transportActive: transportActive, itemUsable: itemUsable) {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    private func resumeRequestedPlayback() {
+        guard playbackIntent.canResumeLoadedEpisode else { return }
+        activateAudioSession()
         player?.play()
+        // AVPlayer.play() resets rate to 1.0, including lock-screen resume.
+        if playbackIntent.rate != 1 { player?.rate = playbackIntent.rate }
         // Slight delay to allow rate to update before refreshing Now Playing
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             self?.updateNowPlayingPlaybackInfo()
@@ -518,6 +594,7 @@ class PinepodsAudioPlayer: NSObject {
     }
 
     func pause() {
+        playbackIntent.pause()
         NSLog("[PinepodsAudioPlayer] pause")
         player?.pause()
         // Update Now Playing immediately with rate 0 to indicate paused state
@@ -526,6 +603,9 @@ class PinepodsAudioPlayer: NSObject {
     }
 
     func stop() {
+        playbackIntent.stop()
+        lastRequest = nil
+        loadInFlight = false
         NSLog("[PinepodsAudioPlayer] stop")
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -535,8 +615,9 @@ class PinepodsAudioPlayer: NSObject {
     func seek(toMilliseconds milliseconds: Int) {
         NSLog("[PinepodsAudioPlayer] seek to \(milliseconds)ms")
         let time = CMTime(value: CMTimeValue(milliseconds), timescale: 1000)
-        player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-        updateNowPlayingPlaybackInfo()
+        player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async { self?.updateNowPlayingPlaybackInfo() }
+        }
     }
 
     func fastForward(milliseconds: Int) {
@@ -560,9 +641,18 @@ class PinepodsAudioPlayer: NSObject {
         seek(toMilliseconds: newPosition)
     }
 
+    /// Player output volume (0-1), used to fade out at the end of a sleep timer.
+    func setVolume(_ volume: Float) {
+        player?.volume = max(0, min(1, volume))
+    }
+
     func setPlaybackSpeed(_ speed: Float) {
         NSLog("[PinepodsAudioPlayer] setPlaybackSpeed: \(speed)")
-        player?.rate = speed
+        playbackIntent.setRate(speed)
+        // Changing a preference while paused must not start playback.
+        if playbackIntent.canPlay, let player = player, player.rate != 0 {
+            player.rate = playbackIntent.rate
+        }
         updateNowPlayingPlaybackInfo()
     }
 
@@ -579,17 +669,63 @@ class PinepodsAudioPlayer: NSObject {
     func setSkipSegments(enabled: Bool, segments: [(start: Double, end: Double)]) {
         NSLog("[PinepodsAudioPlayer] setSkipSegments: enabled=\(enabled), count=\(segments.count)")
         skipSilenceEnabled = enabled
-        skipSegments = segments.sorted { $0.start < $1.start }
+        setSkipRanges(segments.sorted { $0.start < $1.start })
     }
 
-    /// Called from the 1s periodic observer: if the playhead is inside a silence
+    private func setSkipRanges(_ ranges: [(start: Double, end: Double)]) {
+        skipSegments = ranges
+        skipSeekInFlight = false
+        lastSkippedIndex = nil
+        abandonedSkipIndices.removeAll()
+
+        if let observer = skipBoundaryObserver {
+            player?.removeTimeObserver(observer)
+            skipBoundaryObserver = nil
+        }
+        guard let player = player, !ranges.isEmpty else { return }
+        let times = ranges.map {
+            NSValue(time: CMTime(seconds: $0.start + 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC)))
+        }
+        skipBoundaryObserver = player.addBoundaryTimeObserver(forTimes: times, queue: .main) { [weak self] in
+            guard let self = self, let now = self.player?.currentTime(), now.isValid else { return }
+            self.applySilenceSkipIfNeeded(at: now.seconds)
+        }
+    }
+
+    /// Called from the 1s periodic observer: if the playhead is inside a skip
     /// range, seek to its end. A small tolerance avoids seeking when we're
     /// essentially already past the range.
+    ///
+    /// Waits until the episode has loaded (including its start-position seek) and
+    /// is ready: an episode that opens on an ad would otherwise seek while still
+    /// loading, cancelling the start seek and leaving playback stuck.
     private func applySilenceSkipIfNeeded(at seconds: Double) {
-        guard skipSilenceEnabled, !skipSegments.isEmpty, seconds.isFinite else { return }
-        if let seg = skipSegments.first(where: { seconds >= $0.start && seconds < $0.end - 0.25 }) {
-            let target = CMTime(seconds: seg.end, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-            player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        guard skipSilenceEnabled, !skipSegments.isEmpty, seconds.isFinite, !skipSeekInFlight,
+              !loadInFlight, playbackIntent.isLoaded,
+              let player = player, let item = player.currentItem, item.status == .readyToPlay else { return }
+        let duration = item.duration.seconds
+        guard duration.isFinite, duration > 0 else { return }
+
+        guard let index = skipSegments.indices.first(where: {
+            !abandonedSkipIndices.contains($0)
+                && seconds >= skipSegments[$0].start && seconds < skipSegments[$0].end - 0.25
+        }) else { return }
+
+        // Back inside the range just skipped: the seek didn't take (or the user
+        // went back to hear it). Leave this range alone rather than loop.
+        let now = Date().timeIntervalSince1970
+        if index == lastSkippedIndex && now - lastSkipTime < 5 {
+            abandonedSkipIndices.insert(index)
+            return
+        }
+        lastSkippedIndex = index
+        lastSkipTime = now
+
+        let end = min(skipSegments[index].end, duration)
+        let target = CMTime(seconds: end, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        skipSeekInFlight = true
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async { self?.skipSeekInFlight = false }
         }
     }
 
@@ -614,7 +750,7 @@ class PinepodsAudioPlayer: NSObject {
 
     // MARK: - Private Helpers
 
-    private func sendPlaybackStateEvent() {
+    private func sendPlaybackStateEvent(updateNowPlaying: Bool = true) {
         guard let player = player else { return }
 
         let position = getCurrentPosition()
@@ -642,8 +778,9 @@ class PinepodsAudioPlayer: NSObject {
             "speed": player.rate
         ])
 
-        // Update now playing info
-        updateNowPlayingPlaybackInfo()
+        // The lock screen extrapolates elapsed time from the rate, so it only
+        // needs refreshing on state changes, not every tick.
+        if updateNowPlaying { updateNowPlayingPlaybackInfo() }
     }
 
     private func getBufferedPosition() -> Int {
@@ -668,12 +805,8 @@ class PinepodsAudioPlayer: NSObject {
     }
 
     private func sendError(code: Int, message: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.eventSink?(FlutterError(
-                code: String(code),
-                message: message,
-                details: nil
-            ))
-        }
+        // A regular event (not a FlutterError) so the Dart side leaves the
+        // buffering state instead of only logging a stream error.
+        sendEvent(["type": "error", "code": code, "message": message])
     }
 }

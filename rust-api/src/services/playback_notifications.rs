@@ -30,7 +30,11 @@ const FINISH_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MILESTONES: [i32; 3] = [25, 50, 75];
 
 fn media_key_part(is_youtube: bool) -> &'static str {
-    if is_youtube { "yt" } else { "ep" }
+    if is_youtube {
+        "yt"
+    } else {
+        "ep"
+    }
 }
 
 fn start_key(user_id: i32, episode_id: i32, is_youtube: bool) -> String {
@@ -73,9 +77,7 @@ async fn playback_enabled(state: &AppState, user_id: i32) -> bool {
         Err(e) => {
             // Usually a missing UserNotificationPreferences table (migration 060
             // not applied). Surface it so silent no-ops are diagnosable.
-            tracing::warn!(
-                "Playback notification preference check failed for user {user_id}: {e}"
-            );
+            tracing::warn!("Playback notification preference check failed for user {user_id}: {e}");
             false
         }
     }
@@ -140,7 +142,7 @@ pub async fn notify_start(
     }
 
     let key = start_key(user_id, episode_id, is_youtube);
-    match state.redis_client.set_nx(&key, 1, START_TTL_SECS).await {
+    match state.redis_client.set_nx_ex(&key, 1, START_TTL_SECS).await {
         Ok(true) => {}
         Ok(false) => return Ok(()),
         Err(e) => {
@@ -199,7 +201,7 @@ pub async fn notify_report(
     if previous_position <= 0 {
         let key = start_key(user_id, episode_id, is_youtube);
         if matches!(
-            state.redis_client.set_nx(&key, 1, START_TTL_SECS).await,
+            state.redis_client.set_nx_ex(&key, 1, START_TTL_SECS).await,
             Ok(true)
         ) {
             let (title, message) = playback_start_message(&info, None);
@@ -233,7 +235,7 @@ pub async fn notify_report(
         if matches!(
             state
                 .redis_client
-                .set_nx(&key, 1, MILESTONE_TTL_SECS)
+                .set_nx_ex(&key, 1, MILESTONE_TTL_SECS)
                 .await,
             Ok(true)
         ) {
@@ -274,7 +276,7 @@ pub async fn notify_finish(
     }
 
     let key = finish_key(user_id, episode_id, is_youtube);
-    match state.redis_client.set_nx(&key, 1, FINISH_TTL_SECS).await {
+    match state.redis_client.set_nx_ex(&key, 1, FINISH_TTL_SECS).await {
         Ok(true) => {}
         Ok(false) => return Ok(()),
         Err(e) => {

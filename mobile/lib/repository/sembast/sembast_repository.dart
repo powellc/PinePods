@@ -223,6 +223,19 @@ class SembastRepository extends Repository {
   }
 
   @override
+  Future<List<Episode>> findPinepodsEpisodes() async {
+    final finder = Finder(
+      filter: Filter.custom((record) {
+        final value = record['guid'];
+        return value is String && value.startsWith('pinepods_');
+      }),
+    );
+
+    final snapshots = await _episodeStore.find(await _db, finder: finder);
+    return snapshots.map((s) => Episode.fromMap(s.key, s.value)).toList();
+  }
+
+  @override
   Future<Episode?> findEpisodeById(int? id) async {
     final finder = Finder(filter: Filter.byKey(id));
     final RecordSnapshot<int, Map<String, Object?>> snapshot =
@@ -243,6 +256,23 @@ class SembastRepository extends Repository {
     }
 
     return await _loadEpisodeSnapshot(snapshot.key, snapshot.value);
+  }
+
+  @override
+  Future<List<Episode>> findEpisodesByGuidOrLegacy(String guid) async {
+    final legacyPrefix = '${guid}_';
+    final finder = Finder(
+      filter: Filter.or([
+        Filter.equals('guid', guid),
+        Filter.custom((record) {
+          final value = record['guid'];
+          return value is String && value.startsWith(legacyPrefix);
+        }),
+      ]),
+    );
+
+    final snapshots = await _episodeStore.find(await _db, finder: finder);
+    return snapshots.map((s) => Episode.fromMap(s.key, s.value)).toList();
   }
 
   // TODO: Remove nullable on pguid as this does not make sense.
@@ -403,10 +433,14 @@ class SembastRepository extends Repository {
 
   @override
   Future<void> saveQueue(List<Episode> episodes) async {
-    /// Check to see if we have any ad-hoc episodes and save them first
+    /// Check to see if we have any ad-hoc episodes and save them first. These
+    /// must be awaited: the queue record we write below only stores guids, so if
+    /// the episodes aren't persisted before saveQueue returns, a subsequent
+    /// loadQueue (or an app restart) finds the queue referencing episodes that
+    /// don't exist yet.
     for (var e in episodes) {
       if (e.pguid == null || e.pguid!.isEmpty) {
-        _saveEpisode(e, false);
+        await _saveEpisode(e, false);
       }
     }
 

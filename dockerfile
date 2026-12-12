@@ -29,51 +29,43 @@ COPY ./web/static /app/static
 WORKDIR /app
 # Build the Yew application in release mode
 RUN RUSTFLAGS="--cfg=web_sys_unstable_apis --cfg getrandom_backend=\"wasm_js\"" trunk build --features server_build --release
+# Compressed copies for nginx's gzip_static
+RUN find dist -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.json' -o -name '*.html' -o -name '*.svg' \) \
+    -size +1k -exec gzip -9 -k {} \;
 
-# Go builder stage for the gpodder API
-FROM golang:alpine AS go-builder
-WORKDIR /gpodder-api
-
-# Install build dependencies
-RUN apk add --no-cache git
-
-# Copy go module files first for better layer caching
-COPY ./gpodder-api/go.mod ./gpodder-api/go.sum ./
-RUN go mod download
-
-# Copy the rest of the source code
-COPY ./gpodder-api/cmd ./cmd
-COPY ./gpodder-api/config ./config
-COPY ./gpodder-api/internal ./internal
-
-# Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o gpodder-api ./cmd/server/
+# uv, mounted into the Python builder stage
+FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
 
 # Python builder stage for database setup
-FROM python:3.11-alpine AS python-builder
+FROM alpine AS python-builder
 WORKDIR /build
+ENV UV_PYTHON_INSTALL_DIR=/python UV_PYTHON_PREFERENCE=only-managed
 
 # Install build dependencies for PyInstaller and MariaDB connector
 RUN apk add --no-cache gcc musl-dev libffi-dev openssl-dev mariadb-connector-c-dev
 
+# Install Python
+COPY ./.python-version ./
+RUN --mount=from=uv,source=/uv,target=/bin/uv uv python install
+
+# Install Python dependencies including PyInstaller
+COPY ./pyproject.toml ./uv.lock ./
+RUN --mount=from=uv,source=/uv,target=/bin/uv \
+    uv sync --locked --no-cache --extra mariadb --group build
+ENV PATH="/build/.venv/bin:$PATH"
+
 # Copy Python source files
 COPY ./database_functions ./database_functions
 COPY ./startup/setup_database_new.py ./startup/setup_database_new.py
-COPY ./requirements.txt ./requirements.txt
-
-# Install Python dependencies including PyInstaller
-RUN pip install --no-cache-dir -r requirements.txt pyinstaller
 
 # Build standalone database setup binary
 RUN pyinstaller --onefile \
     --name pinepods-db-setup \
     --hidden-import psycopg \
     --hidden-import mysql.connector \
+    --hidden-import sqlite3 \
     --hidden-import cryptography \
     --hidden-import cryptography.fernet \
-    --hidden-import passlib \
-    --hidden-import passlib.hash \
-    --hidden-import passlib.hash.argon2 \
     --hidden-import argon2 \
     --hidden-import argon2.exceptions \
     --hidden-import argon2.profiles \
@@ -126,7 +118,7 @@ RUN ARCH=$(uname -m) && \
     chmod +x /usr/local/bin/yt-dlp
 
 # Download and install Horust (x86_64)
-RUN wget -O /tmp/horust.tar.gz "https://github.com/FedericoPonzi/Horust/releases/download/v0.1.13/horust-x86_64-unknown-linux-musl.tar.gz" && \
+RUN wget -O /tmp/horust.tar.gz "https://github.com/FedericoPonzi/Horust/releases/download/v0.1.14/horust-x86_64-unknown-linux-musl.tar.gz" && \
     cd /tmp && tar -xzf horust.tar.gz && \
     mv horust /usr/local/bin/ && \
     chmod +x /usr/local/bin/horust && \
@@ -139,8 +131,6 @@ COPY --from=python-builder /build/dist/pinepods-db-setup /usr/local/bin/
 COPY --from=builder /app/dist /var/www/html/
 # Copy translation files for the Rust API to access
 COPY ./web/src/translations /var/www/html/static/translations
-# Copy Go API binary from the go-builder stage
-COPY --from=go-builder /gpodder-api/gpodder-api /usr/local/bin/
 # Copy Rust API binary from the rust-api-builder stage
 COPY --from=rust-api-builder /rust-api/target/release/pinepods-api /usr/local/bin/
 # Move to the root directory to execute the startup script
@@ -173,15 +163,11 @@ LABEL org.opencontainers.image.title="PinePods" \
 # Configure Nginx
 COPY startup/nginx.conf /etc/nginx/nginx.conf
 
-# Copy script to start gpodder API
-COPY ./gpodder-api/start-gpodder.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/start-gpodder.sh
-
 RUN cp /usr/share/zoneinfo/UTC /etc/localtime && \
     echo "UTC" > /etc/timezone
 
-# Expose ports (nginx web UI + gpodder API)
-EXPOSE 8040 8042
+# Expose the nginx port (web UI, API and gpodder sync)
+EXPOSE 8040
 
 # Container health: nginx proxies /api -> Rust API, which verifies DB connectivity.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

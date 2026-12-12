@@ -22,6 +22,9 @@ import 'package:provider/provider.dart';
 import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sliver_tools/sliver_tools.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/ui/widgets/soft_ui.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 /// Sort direction options for downloads
 enum DownloadSortDirection {
@@ -260,7 +263,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     } catch (e) {
       log.severe('Error loading server download summary: $e');
       setState(() {
-        _errorMessage = 'Failed to load server downloads: $e';
+        _errorMessage = L.of(context)!.failed_to_load_server_downloads(e.toString());
         _isLoadingServerSummary = false;
       });
     }
@@ -351,7 +354,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     final grouped = <String, List<Episode>>{};
 
     for (final episode in episodes) {
-      final podcastName = episode.podcast ?? 'Unknown Podcast';
+      final podcastName = episode.podcast ?? L.of(context)!.unknown_podcast;
       if (!grouped.containsKey(podcastName)) {
         grouped[podcastName] = [];
       }
@@ -420,12 +423,12 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
             }).where((s) => s.episodeCount > 0 || (_podcastPageState[s.podcastId]?.episodes.isNotEmpty ?? false)).toList();
           });
         } else {
-          _showErrorSnackBar('Failed to delete episode from server');
+          _showErrorSnackBar(L.current.failed_to_delete_from_server);
         }
       }
     } catch (e) {
       log.severe('Error deleting server episode: $e');
-      _showErrorSnackBar('Error deleting episode: $e');
+      _showErrorSnackBar(L.current.error_deleting_episode(e.toString()));
     }
   }
 
@@ -450,37 +453,15 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
 
   Future<void> _localDownloadServerEpisode(PinepodsEpisode episode) async {
     try {
-      final localEpisode = Episode(
-        guid: 'pinepods_${episode.episodeId}_${DateTime.now().millisecondsSinceEpoch}',
-        pguid: 'pinepods_${episode.podcastName.replaceAll(' ', '_').toLowerCase()}',
-        podcast: episode.podcastName,
-        title: episode.episodeTitle,
-        description: episode.episodeDescription,
-        imageUrl: episode.episodeArtwork,
-        contentUrl: episode.episodeUrl,
-        duration: episode.episodeDuration,
-        publicationDate: DateTime.tryParse(episode.episodePubDate),
-        author: episode.podcastName,
-        season: 0,
-        episode: 0,
-        // Episode.position is stored in milliseconds; listenDuration is seconds.
-        position: (episode.listenDuration ?? 0) * 1000,
-        played: episode.completed,
-        chapters: [],
-        transcriptUrls: [],
-      );
-
-      final podcastBloc = Provider.of<PodcastBloc>(context, listen: false);
-      await podcastBloc.podcastService.saveEpisode(localEpisode);
-      final success = await podcastBloc.downloadService.downloadEpisode(localEpisode);
+      final success = await LocalDownloadUtils.localDownloadEpisode(context, episode);
 
       if (success) {
-        _showSnackBar('Episode download started', Colors.green);
+        _showSnackBar(L.current.episode_download_started, Colors.green);
       } else {
-        _showSnackBar('Failed to start download', Colors.red);
+        _showSnackBar(L.current.failed_to_start_download, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error starting local download: $e', Colors.red);
+      _showSnackBar(L.current.error_starting_local_download(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -523,7 +504,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     if (userId == null ||
         settings.pinepodsServer == null ||
         settings.pinepodsApiKey == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return null;
     }
     _pinepodsService.setCredentials(
@@ -558,20 +539,21 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
               episode.episodeId, userId, episode.isYoutube);
       if (success) {
         onUpdated(_updateEpisodeFlags(episode, saved: !wasSaved));
-        _showSnackBar(wasSaved ? 'Removed from saved' : 'Episode saved!',
+        _showSnackBar(wasSaved ? 'Removed from saved' : L.current.episode_saved,
             wasSaved ? Colors.orange : Colors.green);
       } else {
-        _showSnackBar('Failed to update saved status', Colors.red);
+        _showSnackBar(L.current.failed_to_update_saved_status, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating saved status: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_saved_status(e.toString()), Colors.red);
     }
   }
 
   Future<void> _toggleQueueEpisode(
     PinepodsEpisode episode,
-    void Function(PinepodsEpisode) onUpdated,
-  ) async {
+    void Function(PinepodsEpisode) onUpdated, {
+    String? position,
+  }) async {
     final userId = _requireUserId();
     if (userId == null) return;
     try {
@@ -580,16 +562,16 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           ? await _pinepodsService.removeQueuedEpisode(
               episode.episodeId, userId, episode.isYoutube)
           : await _pinepodsService.queueEpisode(
-              episode.episodeId, userId, episode.isYoutube);
+              episode.episodeId, userId, episode.isYoutube, position: position);
       if (success) {
         onUpdated(_updateEpisodeFlags(episode, queued: !wasQueued));
-        _showSnackBar(wasQueued ? 'Removed from queue' : 'Added to queue!',
+        _showSnackBar(wasQueued ? 'Removed from queue' : L.current.added_to_queue_excl,
             wasQueued ? Colors.orange : Colors.green);
       } else {
-        _showSnackBar('Failed to update queue', Colors.red);
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating queue: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_queue(e.toString()), Colors.red);
     }
   }
 
@@ -609,13 +591,13 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
       if (success) {
         onUpdated(_updateEpisodeFlags(episode, completed: !wasCompleted));
         _showSnackBar(
-            wasCompleted ? 'Marked as incomplete' : 'Marked as complete!',
+            wasCompleted ? 'Marked as incomplete' : L.current.marked_as_complete,
             wasCompleted ? Colors.orange : Colors.green);
       } else {
-        _showSnackBar('Failed to update completion', Colors.red);
+        _showSnackBar(L.current.failed_to_update_completion_short, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating completion: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_completion(e.toString()), Colors.red);
     }
   }
 
@@ -665,16 +647,16 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                       width: 40,
                       height: 40,
                       fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => const Icon(Icons.cloud_download, color: Colors.blue),
+                      errorBuilder: (_, __, ___) => const Icon(PhosphorIconsFill.cloudArrowDown, color: Colors.blue),
                     ),
                   )
-                : const Icon(Icons.cloud_download, color: Colors.blue),
+                : const Icon(PhosphorIconsFill.cloudArrowDown, color: Colors.blue),
             title: Text(
               summary.podcastName,
               style: const TextStyle(fontWeight: FontWeight.bold),
             ),
-            subtitle: Text('$total episode${total != 1 ? 's' : ''}'),
-            trailing: Icon(isExpanded ? Icons.expand_less : Icons.expand_more),
+            subtitle: Text(L.of(context)!.episodes_count(total)),
+            trailing: Icon(isExpanded ? PhosphorIconsRegular.caretUp : PhosphorIconsRegular.caretDown),
             onTap: () => _togglePodcastExpansion(podcastKey, podcastId: summary.podcastId),
           ),
           if (isExpanded) ...[
@@ -695,8 +677,8 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: TextButton.icon(
                     onPressed: () => _loadEpisodesForPodcast(summary.podcastId),
-                    icon: const Icon(Icons.expand_more),
-                    label: Text('Load More (${total - offset} remaining)'),
+                    icon: const Icon(PhosphorIconsRegular.caretDown),
+                    label: Text(L.of(context)!.load_more_remaining(total - offset)),
                   ),
                 ),
             ],
@@ -745,6 +727,11 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           Navigator.of(context).pop();
           _toggleQueueEpisode(
               episode, (u) => _updateServerEpisodeInState(podcastId, u));
+        },
+        onQueueAt: (position) {
+          Navigator.of(context).pop();
+          _toggleQueueEpisode(
+              episode, (u) => _updateServerEpisodeInState(podcastId, u), position: position);
         },
         onMarkComplete: () {
           Navigator.of(context).pop();
@@ -838,6 +825,10 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           Navigator.of(context).pop();
           _toggleQueueEpisode(pe, (_) {});
         },
+        onQueueAt: (position) {
+          Navigator.of(context).pop();
+          _toggleQueueEpisode(pe, (_) {}, position: position);
+        },
         onMarkComplete: () {
           Navigator.of(context).pop();
           _toggleMarkComplete(pe, (_) {});
@@ -900,7 +891,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.error_outline, size: 64, color: Colors.red[300]),
+                    Icon(PhosphorIconsRegular.warningCircle, size: 64, color: Colors.red[300]),
                     const SizedBox(height: 16),
                     Text(
                       _errorMessage!.userFriendlyMessage,
@@ -908,7 +899,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                       style: Theme.of(context).textTheme.bodyLarge,
                     ),
                     const SizedBox(height: 16),
-                    ElevatedButton(onPressed: _loadDownloads, child: const Text('Retry')),
+                    ElevatedButton(onPressed: _loadDownloads, child: Text(L.of(context)!.retry)),
                   ],
                 ),
               ),
@@ -927,52 +918,39 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           if (hasActiveFilters) {
             return MultiSliver(
               children: [
-                _buildSearchAndFilterBar(),
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.filter_list_off, size: 64, color: Theme.of(context).primaryColor),
-                        const SizedBox(height: 16),
-                        Text('No downloads found', style: Theme.of(context).textTheme.headlineSmall),
-                        const SizedBox(height: 8),
-                        Text(_getNoResultsMessage(), style: Theme.of(context).textTheme.bodyMedium, textAlign: TextAlign.center),
-                        const SizedBox(height: 16),
-                        TextButton.icon(
-                          onPressed: _clearAllFilters,
-                          icon: const Icon(Icons.clear_all),
-                          label: const Text('Clear Filters'),
-                        ),
-                      ],
-                    ),
+                ..._buildHeaderSlivers(),
+                SliverToBoxAdapter(
+                  child: SoftEmptyState(
+                    icon: PhosphorIconsRegular.funnelSimpleX,
+                    title: L.of(context)!.no_downloads_found,
+                    body: _getNoResultsMessage(),
+                    action: TextButton(onPressed: _clearAllFilters, child: Text(L.of(context)!.clear_filters)),
                   ),
                 ),
               ],
             );
           } else {
-            return SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.download_outlined, size: 64, color: Colors.grey[400]),
-                    const SizedBox(height: 16),
-                    Text('No downloads found', style: Theme.of(context).textTheme.headlineSmall),
-                    const SizedBox(height: 8),
-                    Text('Downloaded episodes will appear here', style: Theme.of(context).textTheme.bodyMedium),
-                  ],
+            return MultiSliver(
+              children: [
+                SliverToBoxAdapter(child: _buildSectionHeader()),
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: SoftEmptyState(
+                      icon: PhosphorIconsRegular.downloadSimple,
+                      title: L.of(context)!.no_downloads_yet,
+                      body: L.of(context)!.downloads_empty_body,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             );
           }
         }
 
         return MultiSliver(
           children: [
-            _buildSearchAndFilterBar(),
+            ..._buildHeaderSlivers(),
             _buildDownloadsList(visibleServer, hasVisibleLocal),
           ],
         );
@@ -992,16 +970,18 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           future: repository.getPendingActions().then((a) => a.length),
           builder: (context, snapshot) {
             final count = snapshot.data ?? 0;
-            return TextButton.icon(
+            return IconButton(
+              tooltip: count > 0 ? L.of(context)!.action_queue_pending(count) : L.of(context)!.action_queue,
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const ActionQueue()),
               ),
-              icon: Icon(count > 0 ? Icons.sync_problem : Icons.sync, size: 16),
-              label: Text(count > 0 ? 'Action Queue ($count)' : 'Action Queue'),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                visualDensity: VisualDensity.compact,
-                foregroundColor: count > 0 ? Colors.orange[700] : null,
+              icon: Badge(
+                isLabelVisible: count > 0,
+                label: Text('$count'),
+                child: Icon(
+                  count > 0 ? PhosphorIconsRegular.warning : PhosphorIconsRegular.arrowsClockwise,
+                  color: count > 0 ? Colors.orange[700] : null,
+                ),
               ),
             );
           },
@@ -1010,130 +990,60 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     );
   }
 
-  Widget _buildSearchAndFilterBar() {
-    return SliverToBoxAdapter(
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                _buildActionQueueButton(),
-                const SizedBox(width: 4),
-                TextButton.icon(
-                  onPressed: () => Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const DownloadActivity()),
-                  ),
-                  icon: const Icon(Icons.history, size: 16),
-                  label: const Text('Download Activity'),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      hintText: 'Search downloads...',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: _searchQuery.isNotEmpty
-                          ? IconButton(icon: const Icon(Icons.clear), onPressed: () => _searchController.clear())
-                          : null,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      filled: true,
-                      fillColor: Theme.of(context).cardColor,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Container(
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).cardColor,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Theme.of(context).dividerColor),
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<DownloadSortDirection>(
-                      value: _sortDirection,
-                      icon: const Icon(Icons.sort),
-                      items: const [
-                        DropdownMenuItem(value: DownloadSortDirection.newestFirst, child: Text('Newest')),
-                        DropdownMenuItem(value: DownloadSortDirection.oldestFirst, child: Text('Oldest')),
-                        DropdownMenuItem(value: DownloadSortDirection.titleAZ, child: Text('Title A-Z')),
-                        DropdownMenuItem(value: DownloadSortDirection.titleZA, child: Text('Title Z-A')),
-                      ],
-                      onChanged: (value) {
-                        if (value != null) _setSortDirection(value);
-                      },
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  _buildFilterChip(label: 'Clear All', icon: Icons.clear_all, isActive: false, onTap: _clearAllFilters),
-                  const SizedBox(width: 8),
-                  _buildFilterChip(
-                    label: 'Server',
-                    icon: Icons.cloud_download,
-                    isActive: _typeFilter == DownloadTypeFilter.serverOnly,
-                    onTap: () => _setTypeFilter(_typeFilter == DownloadTypeFilter.serverOnly ? DownloadTypeFilter.all : DownloadTypeFilter.serverOnly),
-                  ),
-                  const SizedBox(width: 8),
-                  _buildFilterChip(
-                    label: 'Local',
-                    icon: Icons.smartphone,
-                    isActive: _typeFilter == DownloadTypeFilter.localOnly,
-                    onTap: () => _setTypeFilter(_typeFilter == DownloadTypeFilter.localOnly ? DownloadTypeFilter.all : DownloadTypeFilter.localOnly),
-                  ),
-                ],
-              ),
-            ),
-          ],
+  Widget _buildSectionHeader() {
+    return SoftSectionHeader(
+      title: L.of(context)!.downloads,
+      trailing: [
+        _buildActionQueueButton(),
+        IconButton(
+          tooltip: L.of(context)!.download_activity,
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const DownloadActivity()),
+          ),
+          icon: const Icon(PhosphorIconsRegular.clockCounterClockwise),
         ),
-      ),
+      ],
     );
   }
 
-  Widget _buildFilterChip({required String label, required IconData icon, required bool isActive, required VoidCallback onTap}) {
-    final theme = Theme.of(context);
-    return Material(
-      color: isActive ? theme.primaryColor : theme.cardColor,
-      borderRadius: BorderRadius.circular(20),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(20),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: isActive ? theme.primaryColor : theme.dividerColor),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 18, color: isActive ? Colors.white : theme.iconTheme.color),
-              const SizedBox(width: 6),
-              Text(label, style: TextStyle(color: isActive ? Colors.white : theme.textTheme.bodyMedium?.color, fontWeight: FontWeight.w500)),
-            ],
-          ),
+  List<Widget> _buildHeaderSlivers() {
+    return [
+      SliverToBoxAdapter(child: _buildSectionHeader()),
+      ListToolbar.sliver(
+        context,
+        ListToolbar<DownloadSortDirection>(
+          searchController: _searchController,
+          searchHint: L.of(context)!.search_downloads,
+          filters: [
+            ToolbarFilter(
+              label: L.of(context)!.filter_all,
+              selected: _typeFilter == DownloadTypeFilter.all,
+              onTap: () => _setTypeFilter(DownloadTypeFilter.all),
+            ),
+            ToolbarFilter(
+              label: L.of(context)!.server,
+              icon: PhosphorIconsRegular.cloud,
+              selected: _typeFilter == DownloadTypeFilter.serverOnly,
+              onTap: () => _setTypeFilter(DownloadTypeFilter.serverOnly),
+            ),
+            ToolbarFilter(
+              label: L.of(context)!.on_device,
+              icon: PhosphorIconsRegular.deviceMobile,
+              selected: _typeFilter == DownloadTypeFilter.localOnly,
+              onTap: () => _setTypeFilter(DownloadTypeFilter.localOnly),
+            ),
+          ],
+          sortOptions: {
+            DownloadSortDirection.newestFirst: L.of(context)!.sort_newest_first,
+            DownloadSortDirection.oldestFirst: L.of(context)!.sort_oldest_first,
+            DownloadSortDirection.titleAZ: L.of(context)!.sort_title_az,
+            DownloadSortDirection.titleZA: L.of(context)!.sort_title_za,
+          },
+          sortValue: _sortDirection,
+          onSort: _setSortDirection,
         ),
       ),
-    );
+    ];
   }
 
   Widget _buildDownloadsList(List<PodcastDownloadSummary> serverSummaries, bool hasVisibleLocal) {
@@ -1144,10 +1054,10 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
             child: Row(
               children: [
-                Icon(Icons.smartphone, color: Colors.green[600]),
+                Icon(PhosphorIconsRegular.deviceMobile, color: Colors.green[600]),
                 const SizedBox(width: 8),
                 Text(
-                  'Local Downloads',
+                  L.of(context)!.local_downloads,
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold, color: Colors.green[600]),
                 ),
               ],
@@ -1161,10 +1071,10 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
             padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
             child: Row(
               children: [
-                Icon(Icons.cloud_download, color: Colors.blue[600]),
+                Icon(PhosphorIconsFill.cloudArrowDown, color: Colors.blue[600]),
                 const SizedBox(width: 8),
                 Text(
-                  'Server Downloads',
+                  L.of(context)!.server_downloads_title,
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold, color: Colors.blue[600]),
                 ),
               ],
@@ -1179,12 +1089,15 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
   }
 
   String _getNoResultsMessage() {
-    final parts = <String>[];
-    if (_searchQuery.isNotEmpty) parts.add('matching "$_searchQuery"');
-    if (_typeFilter == DownloadTypeFilter.serverOnly) parts.add('in server downloads');
-    else if (_typeFilter == DownloadTypeFilter.localOnly) parts.add('in local downloads');
-    if (parts.isEmpty) return 'No downloads match your filters';
-    return 'No downloads ${parts.join(' ')}';
+    final l = L.of(context)!;
+    final hasQuery = _searchQuery.isNotEmpty;
+    if (_typeFilter == DownloadTypeFilter.serverOnly) {
+      return hasQuery ? l.no_server_downloads_match_query(_searchQuery) : l.no_server_downloads;
+    }
+    if (_typeFilter == DownloadTypeFilter.localOnly) {
+      return hasQuery ? l.no_local_downloads_match_query(_searchQuery) : l.no_local_downloads;
+    }
+    return hasQuery ? l.no_downloads_match_query(_searchQuery) : l.no_downloads_match_filters;
   }
 
   Future<void> _playServerEpisode(PinepodsEpisode episode) async {
@@ -1192,7 +1105,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
       log.info('Playing server episode: ${episode.episodeTitle}');
       final audioService = GlobalServices.pinepodsAudioService;
       if (audioService == null) {
-        _showErrorSnackBar('Audio service not available');
+        _showErrorSnackBar(L.of(context)!.audio_service_not_available);
         return;
       }
       // Route through the unified PinePods path. The audio service prefers an
@@ -1208,7 +1121,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
       log.info('Successfully started server episode playback');
     } catch (e) {
       log.severe('Error playing server episode: $e');
-      _showErrorSnackBar('Failed to play episode: $e');
+      _showErrorSnackBar(L.current.failed_to_play_episode(e.toString()));
     }
   }
 
@@ -1217,7 +1130,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
       log.info('Playing local episode: ${episode.title}');
       final audioService = GlobalServices.pinepodsAudioService;
       if (audioService == null) {
-        _showErrorSnackBar('Audio service not available');
+        _showErrorSnackBar(L.of(context)!.audio_service_not_available);
         return;
       }
       // Play through the unified PinePods path so position/duration tracking and
@@ -1232,87 +1145,64 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
       log.info('Successfully started local episode playback');
     } catch (e) {
       log.severe('Error playing local episode: $e');
-      _showErrorSnackBar('Failed to play episode: $e');
+      _showErrorSnackBar(L.current.failed_to_play_episode(e.toString()));
     }
   }
 
   Widget _buildOfflineDownloadsView(Map<String, List<Episode>> localDownloadsByPodcast) {
+    final warn = Colors.orange[700]!;
     return MultiSliver(
       children: [
         SliverToBoxAdapter(
           child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(16.0),
-            margin: const EdgeInsets.all(12.0),
+            margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
             decoration: BoxDecoration(
-              color: Colors.orange[100],
-              border: Border.all(color: Colors.orange[300]!),
-              borderRadius: BorderRadius.circular(8),
+              color: warn.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(16),
             ),
             child: Row(
               children: [
-                Icon(Icons.cloud_off, color: Colors.orange[800], size: 24),
+                Icon(PhosphorIconsRegular.cloudSlash, color: warn, size: 22),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('Offline Mode', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange[800], fontSize: 16)),
-                      const SizedBox(height: 4),
-                      Text('Server unavailable. Showing local downloads only.', style: TextStyle(color: Colors.orange[700], fontSize: 14)),
+                      Text(L.of(context)!.offline, style: TextStyle(fontWeight: FontWeight.w700, color: warn, fontSize: 15)),
+                      const SizedBox(height: 2),
+                      Text(L.of(context)!.server_unavailable_showing_local,
+                          style: TextStyle(color: warn, fontSize: 13)),
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                ElevatedButton.icon(
+                TextButton(
                   onPressed: () {
                     setState(() { _errorMessage = null; });
                     _loadDownloads();
                   },
-                  icon: Icon(Icons.refresh, size: 16, color: Colors.orange[800]),
-                  label: Text('Retry', style: TextStyle(color: Colors.orange[800], fontSize: 12, fontWeight: FontWeight.w500)),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.orange[50],
-                    elevation: 0,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
+                  style: TextButton.styleFrom(foregroundColor: warn),
+                  child: Text(L.of(context)!.retry),
                 ),
               ],
             ),
           ),
         ),
-        _buildSearchAndFilterBar(),
+        ..._buildHeaderSlivers(),
         if (localDownloadsByPodcast.isEmpty)
           SliverFillRemaining(
             hasScrollBody: false,
             child: Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.cloud_off, size: 64, color: Colors.grey[400]),
-                  const SizedBox(height: 16),
-                  Text('No local downloads', style: Theme.of(context).textTheme.headlineSmall),
-                  const SizedBox(height: 8),
-                  Text('Download episodes while online to access them here', style: Theme.of(context).textTheme.bodyMedium, textAlign: TextAlign.center),
-                ],
+              child: SoftEmptyState(
+                icon: PhosphorIconsRegular.cloudSlash,
+                title: L.of(context)!.no_downloads_on_device,
+                body: L.of(context)!.no_downloads_on_device_body,
               ),
             ),
           )
         else
           SliverList(
             delegate: SliverChildListDelegate([
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                child: Row(
-                  children: [
-                    Icon(Icons.smartphone, color: Colors.green[600]),
-                    const SizedBox(width: 8),
-                    Text('Local Downloads', style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold, color: Colors.green[600])),
-                  ],
-                ),
-              ),
               ..._flattenLocalDownloads(localDownloadsByPodcast).map(_buildLocalEpisodeCard),
               const SizedBox(height: 100),
             ]),

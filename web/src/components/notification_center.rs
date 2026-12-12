@@ -11,7 +11,7 @@ use crate::requests::pod_req::RefreshProgress;
 use crate::requests::task_reqs::{init_task_monitoring, parse_rfc3339_ms};
 use gloo_timers::callback::Interval;
 use gloo_timers::callback::Timeout;
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -145,7 +145,7 @@ fn task_icon(task_type: &str) -> &'static str {
         "youtube_download" | "download_video" | "download_all_videos" => "ph-youtube-logo",
         "playlist_generation" | "update_playlists" => "ph-list-checks",
         "opml_import" | "add_podcast_episodes" => "ph-upload-simple",
-        "refresh_gpodder_subscriptions" | "gpodder_subscription_refresh" => "ph-arrows-left-right",
+        "refresh_gpodder_subscriptions" | "gpodder_subscription_refresh" | "sync_setup" => "ph-arrows-left-right",
         "refresh_nextcloud_subscriptions" | "nextcloud_auth" => "ph-cloud",
         "manual_backup_to_directory" => "ph-floppy-disk",
         "restore_from_backup_file" => "ph-clock-counter-clockwise",
@@ -287,6 +287,7 @@ pub fn notification_center() -> Html {
     let l_backup = i18n.t("notification_center.task_backup").to_string();
     let l_restore = i18n.t("notification_center.task_restore").to_string();
     let l_gpodder = i18n.t("notification_center.task_gpodder_sync").to_string();
+    let l_sync_setup = i18n.t("sync_settings.task_first_sync").to_string();
     let l_nextcloud = i18n.t("notification_center.task_nextcloud_sync").to_string();
     let l_nextcloud_auth = i18n.t("notification_center.task_nextcloud_auth").to_string();
     let l_playlist_update = i18n.t("notification_center.task_playlist_update").to_string();
@@ -301,6 +302,7 @@ pub fn notification_center() -> Html {
     let l_activity = i18n.t("notification_center.activity").to_string();
     let l_clear = i18n.t("notification_center.clear").to_string();
     let l_clear_completed = i18n.t("notification_center.clear_completed").to_string();
+    let l_cancel_queued = i18n.t("notification_center.cancel_queued_task").to_string();
     let l_settings = i18n.t("notification_center.settings").to_string();
 
     let type_label = {
@@ -318,6 +320,7 @@ pub fn notification_center() -> Html {
                 "manual_backup_to_directory" => l_backup.clone(),
                 "restore_from_backup_file" => l_restore.clone(),
                 "refresh_gpodder_subscriptions" | "gpodder_subscription_refresh" => l_gpodder.clone(),
+                "sync_setup" => l_sync_setup.clone(),
                 "refresh_nextcloud_subscriptions" => l_nextcloud.clone(),
                 "nextcloud_auth" => l_nextcloud_auth.clone(),
                 "cleanup_tasks" => l_cleanup.clone(),
@@ -382,7 +385,12 @@ pub fn notification_center() -> Html {
 
     // ---- derived data ----
     let tasks = state.active_tasks.clone().unwrap_or_default();
-    let messages = state.messages.clone();
+    let messages: Vec<NotificationMessage> = state
+        .local_messages
+        .iter()
+        .chain(state.messages.iter())
+        .cloned()
+        .collect();
 
     let active_tasks: Vec<TaskProgress> =
         tasks.iter().filter(|t| is_active(&t.status)).cloned().collect();
@@ -441,23 +449,49 @@ pub fn notification_center() -> Html {
 
     let dismiss_task = {
         let dispatch = dispatch.clone();
+        let creds = creds.clone();
         Callback::from(move |id: String| {
-            dispatch.reduce_mut(move |state| {
-                if let Some(tasks) = &mut state.active_tasks {
-                    tasks.retain(|t| t.task_id != id);
-                }
-            });
+            {
+                let id = id.clone();
+                dispatch.reduce_mut(move |state| {
+                    if let Some(tasks) = &mut state.active_tasks {
+                        tasks.retain(|t| t.task_id != id);
+                    }
+                });
+            }
+            if let Some((_, api_key, server_name)) = creds.clone() {
+                spawn_local(async move {
+                    let _ = crate::requests::notify::dismiss_task(&server_name, &api_key, &id).await;
+                });
+            }
+        })
+    };
+
+    let cancel_task = {
+        let creds = creds.clone();
+        Callback::from(move |id: String| {
+            if let Some((_, api_key, server_name)) = creds.clone() {
+                spawn_local(async move {
+                    let _ = crate::requests::notify::cancel_task(&server_name, &api_key, &id).await;
+                });
+            }
         })
     };
 
     let clear_done = {
         let dispatch = dispatch.clone();
+        let creds = creds.clone();
         Callback::from(move |_| {
             dispatch.reduce_mut(|state| {
                 if let Some(tasks) = &mut state.active_tasks {
                     tasks.retain(|t| !is_done(&t.status));
                 }
             });
+            if let Some((_, api_key, server_name)) = creds.clone() {
+                spawn_local(async move {
+                    let _ = crate::requests::notify::clear_finished_tasks(&server_name, &api_key).await;
+                });
+            }
         })
     };
 
@@ -465,6 +499,12 @@ pub fn notification_center() -> Html {
         let dispatch = dispatch.clone();
         let creds = creds.clone();
         Callback::from(move |id: String| {
+            if id.starts_with("local:") {
+                dispatch.reduce_mut(move |state| {
+                    state.dismiss_local_notice(&id);
+                });
+                return;
+            }
             {
                 let id = id.clone();
                 dispatch.reduce_mut(move |state| state.messages.retain(|m| m.id != id));
@@ -555,6 +595,8 @@ pub fn notification_center() -> Html {
         let sub = task.sub_line();
         let id = task.task_id.clone();
         let on_dismiss = dismiss_task.clone();
+        let on_cancel = cancel_task.clone();
+        let cancellable = task.status == "PENDING" && task.r#type == "transcribe_episode";
         html! {
             <div class={classes!("nc-card", format!("k-{kind}"))}>
                 <span class={classes!("nc-thumb", format!("k-{kind}"))}>
@@ -586,6 +628,13 @@ pub fn notification_center() -> Html {
                             html! {
                                 <button class="nc-x" title="Dismiss"
                                     onclick={Callback::from(move |_| on_dismiss.emit(id.clone()))}>
+                                    <i class="ph ph-x"></i>
+                                </button>
+                            }
+                        } else if cancellable {
+                            html! {
+                                <button class="nc-x" title={l_cancel_queued.clone()}
+                                    onclick={Callback::from(move |_| on_cancel.emit(id.clone()))}>
                                     <i class="ph ph-x"></i>
                                 </button>
                             }
@@ -671,6 +720,26 @@ pub fn notification_center() -> Html {
         let (kind, icon) = msg_kind(&m.severity);
         let id = m.id.clone();
         let on_dismiss = dismiss_message.clone();
+        // Feed problem messages carry a name/URL and an error kind; the text is ours.
+        let kind_text = |k: &Option<String>| {
+            i18n.t(crate::components::setting_components::feed_problems::kind_key(k.as_deref().unwrap_or("other"))).to_string()
+        };
+        let (line1, line2) = match m.category.as_str() {
+            "feed_problem" => (i18n.t("feed_problems.msg_problem").replace("{name}", &m.title), Some(kind_text(&m.body))),
+            "feed_recovered" => (i18n.t("feed_problems.msg_recovered").replace("{name}", &m.title), None),
+            "sync_import_failed" => (
+                i18n.t("feed_problems.msg_import_failed").to_string(),
+                Some(format!("{} · {}", m.title, kind_text(&m.body))),
+            ),
+            _ => (m.title.clone(), m.body.clone()),
+        };
+        let open_link = m.link.clone().map(|link| {
+            let close = close_drawer.clone();
+            Callback::from(move |e: MouseEvent| {
+                yew_router::history::History::push(&yew_router::history::BrowserHistory::new(), link.clone());
+                close.emit(e);
+            })
+        });
         let rel = parse_rfc3339_ms(&m.created_at).map(rel_time).unwrap_or_default();
         html! {
             <div class={classes!("nc-card", format!("k-{kind}"))}>
@@ -683,11 +752,11 @@ pub fn notification_center() -> Html {
                         }
                     }
                 </span>
-                <div class="nc-main-col">
-                    <div class="nc-line1" style="white-space:normal;line-height:1.4">{ m.title.clone() }</div>
+                <div class="nc-main-col" onclick={open_link.clone()} style={open_link.as_ref().map(|_| "cursor:pointer")}>
+                    <div class="nc-line1" style="white-space:normal;line-height:1.4">{ line1 }</div>
                     {
-                        if let Some(body) = &m.body {
-                            html! { <div class="nc-line2" style="white-space:normal">{ body.clone() }</div> }
+                        if let Some(body) = line2 {
+                            html! { <div class="nc-line2" style="white-space:normal">{ body }</div> }
                         } else { html! {} }
                     }
                     <div class="nc-line2"><span class="nc-time" style="opacity:.7">{ rel }</span></div>
@@ -1069,5 +1138,74 @@ pub fn toast_notification() -> Html {
                 }).collect::<Html>()
             }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn task(id: &str, status: &str, progress: f64, group: Option<&str>) -> TaskProgress {
+        serde_json::from_value(serde_json::json!({
+            "task_id": id,
+            "user_id": 1,
+            "item_id": null,
+            "type": "download_episode",
+            "progress": progress,
+            "status": status,
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": null,
+            "details": null,
+            "group": group,
+        }))
+        .expect("task")
+    }
+
+    #[wasm_bindgen_test]
+    fn statuses_are_classified_for_the_tabs() {
+        for status in ["PROGRESS", "STARTED", "DOWNLOADING", "PROCESSING", "FINALIZING", "PENDING"] {
+            assert!(is_active(status), "{status}");
+            assert!(!is_done(status), "{status}");
+        }
+        for status in ["SUCCESS", "FAILED"] {
+            assert!(is_done(status), "{status}");
+            assert!(!is_active(status), "{status}");
+        }
+        assert_eq!(kind_class("PENDING"), "queued");
+        assert_eq!(kind_class("DOWNLOADING"), "active");
+        assert_eq!(kind_class("FAILED"), "failed");
+    }
+
+    #[wasm_bindgen_test]
+    fn running_tasks_sort_first_and_finished_last() {
+        let sorted = sort_tasks(vec![
+            task("done", "SUCCESS", 100.0, None),
+            task("broken", "FAILED", 10.0, None),
+            task("waiting", "PENDING", 0.0, None),
+            task("running", "DOWNLOADING", 50.0, None),
+        ]);
+        let order: Vec<&str> = sorted.iter().map(|t| t.task_id.as_str()).collect();
+        assert_eq!(order, ["running", "waiting", "broken", "done"]);
+    }
+
+    #[wasm_bindgen_test]
+    fn tasks_with_a_group_fold_into_one_row_with_totals() {
+        let nodes = group_tasks(vec![
+            task("solo", "DOWNLOADING", 10.0, None),
+            task("a", "SUCCESS", 100.0, Some("bulk")),
+            task("b", "DOWNLOADING", 50.0, Some("bulk")),
+            task("c", "FAILED", 0.0, Some("bulk")),
+        ]);
+        assert_eq!(nodes.len(), 2);
+        assert!(matches!(&nodes[0], RenderNode::Task(t) if t.task_id == "solo"));
+        let RenderNode::Group(group) = &nodes[1] else { panic!("expected a group") };
+        assert_eq!(group.children.len(), 3);
+        assert_eq!(group.count, 3);
+        assert_eq!(group.done_count, 2);
+        assert_eq!(group.active_count, 1);
+        assert_eq!(group.progress, 50.0);
+        assert!(!group.all_done);
+        assert!(group.any_failed);
     }
 }

@@ -3,14 +3,17 @@ use crate::requests::episode::Episode;
 use crate::requests::pod_req::{
     self, Collection, CollectionEpisodeRequest, CreateCollectionRequest,
 };
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use std::collections::HashSet;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
+use crate::components::modal::{Modal, ModalSize};
 use yewdux::prelude::*;
 
 /// Global overlay (mounted once at the app root) that adds/removes the active episode
 /// to/from collections. Checking a box commits the change immediately — no Save step.
+/// In multi-select mode (`bulk_episodes` set) picking a collection adds every selected
+/// episode to it and closes.
 #[function_component(CollectionPickerModal)]
 pub fn collection_picker_modal() -> Html {
     let (modal_state, modal_dispatch) = use_store::<CollectionModalState>();
@@ -39,6 +42,8 @@ pub fn collection_picker_modal() -> Html {
     let is_open = modal_state.open;
     let episode: Option<Episode> = modal_state.episode.clone();
     let episode_key = episode.as_ref().map(|e| (e.episodeid, e.is_youtube));
+    let bulk = modal_state.bulk_episodes.clone();
+    let is_bulk = !bulk.is_empty();
 
     // (Re)load collections + membership whenever the modal opens for a (new) episode
     {
@@ -50,9 +55,10 @@ pub fn collection_picker_modal() -> Html {
         let new_name = new_name.clone();
         let server = server.clone();
         let api_key = api_key.clone();
-        use_effect_with((is_open, episode_key), move |(is_open, episode_key)| {
-            if *is_open {
-                if let Some((ep_id, is_yt)) = *episode_key {
+        use_effect_with((is_open, episode_key, bulk.clone()), move |(is_open, episode_key, bulk)| {
+            if *is_open && (episode_key.is_some() || !bulk.is_empty()) {
+                let episode_key = if bulk.is_empty() { *episode_key } else { None };
+                {
                     // fresh state each open
                     search.set(String::new());
                     show_new_input.set(false);
@@ -67,11 +73,14 @@ pub fn collection_picker_modal() -> Html {
                         let cols = pod_req::call_get_collections(&server, &api_key, user_id)
                             .await
                             .unwrap_or_default();
-                        let mem = pod_req::call_get_episode_collections(
-                            &server, &api_key, user_id, ep_id, is_yt,
-                        )
-                        .await
-                        .unwrap_or_default();
+                        let mem = match episode_key {
+                            Some((ep_id, is_yt)) => pod_req::call_get_episode_collections(
+                                &server, &api_key, user_id, ep_id, is_yt,
+                            )
+                            .await
+                            .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
                         collections.set(cols);
                         members.set(mem.into_iter().collect());
                         loading.set(false);
@@ -85,28 +94,70 @@ pub fn collection_picker_modal() -> Html {
     if !is_open {
         return html! {};
     }
-    let Some(episode) = episode else { return html! {} };
-    let ep_id = episode.episodeid;
-    let is_yt = episode.is_youtube;
+    if episode.is_none() && !is_bulk {
+        return html! {};
+    }
+    let (ep_id, is_yt) = episode_key.unwrap_or((0, false));
 
     let close = {
         let modal_dispatch = modal_dispatch.clone();
-        Callback::from(move |_| {
+        Callback::from(move |_: ()| {
             modal_dispatch.reduce_mut(|s| {
                 s.open = false;
                 s.episode = None;
+                s.bulk_episodes.clear();
             });
         })
     };
 
+    // Multi-select: add every selected episode to `col_id`, report, and close.
+    let bulk_added_tpl = i18n.t("collections.bulk_added").to_string();
+    let add_bulk = {
+        let server = server.clone();
+        let api_key = api_key.clone();
+        let bulk = bulk.clone();
+        move |col_id: i32, name: String| {
+            let server = server.clone();
+            let api_key = api_key.clone();
+            let bulk = bulk.clone();
+            let msg = bulk_added_tpl
+                .replace("{count}", &bulk.len().to_string())
+                .replace("{name}", &name);
+            spawn_local(async move {
+                match pod_req::call_bulk_add_to_collection(&server, &api_key, user_id, col_id, &bulk).await {
+                    Ok(()) => {
+                        Dispatch::<NotificationState>::global().reduce_mut(|s| s.info_message = Some(msg));
+                        Dispatch::<CollectionModalState>::global().reduce_mut(|s| {
+                            s.open = false;
+                            s.bulk_episodes.clear();
+                        });
+                    }
+                    Err(e) => {
+                        Dispatch::<NotificationState>::global().reduce_mut(|s| {
+                            s.error_message = Some(format!("{}", e));
+                        });
+                    }
+                }
+            });
+        }
+    };
+
     // Immediate add/remove on toggle
     let make_toggle = {
+        let add_bulk = add_bulk.clone();
         let members = members.clone();
         let collections = collections.clone();
         let server = server.clone();
         let api_key = api_key.clone();
         let episode = episode.clone();
-        move |col_id: i32, is_member: bool| -> Callback<MouseEvent> {
+        move |col_id: i32, is_member: bool, name: String| -> Callback<MouseEvent> {
+            if is_bulk {
+                let add_bulk = add_bulk.clone();
+                return Callback::from(move |e: MouseEvent| {
+                    e.stop_propagation();
+                    add_bulk(col_id, name.clone());
+                });
+            }
             let members = members.clone();
             let is_default = collections
                 .iter()
@@ -145,8 +196,7 @@ pub fn collection_picker_modal() -> Html {
                         });
                     } else if is_default {
                         // Keep the saved badge in sync
-                        if now_member {
-                            let ep = episode.clone();
+                        if let (true, Some(ep)) = (now_member, episode.clone()) {
                             Dispatch::<EpisodeStatusState>::global().reduce_mut(move |s| {
                                 if !s.saved_episode_ids().any(|id| id == ep_id) {
                                     s.saved_episodes.push(ep);
@@ -176,7 +226,7 @@ pub fn collection_picker_modal() -> Html {
         let members = members.clone();
         let new_name = new_name.clone();
         let show_new_input = show_new_input.clone();
-        let episode = episode.clone();
+        let add_bulk = add_bulk.clone();
         Callback::from(move |_| {
             let name = (*new_name).trim().to_string();
             if name.is_empty() {
@@ -188,17 +238,18 @@ pub fn collection_picker_modal() -> Html {
             let members = members.clone();
             let new_name = new_name.clone();
             let show_new_input = show_new_input.clone();
-            let episode = episode.clone();
+            let add_bulk = add_bulk.clone();
             spawn_local(async move {
                 let req = CreateCollectionRequest {
                     user_id,
-                    name,
+                    name: name.clone(),
                     description: None,
                     icon: Some("ph-bookmark-simple".to_string()),
                     auto_add_categories: None,
                     backfill: None,
                 };
                 match pod_req::call_create_collection(&server, &api_key, req).await {
+                    Ok(resp) if is_bulk => add_bulk(resp.collection_id, name),
                     Ok(resp) => {
                         // Add the episode to the freshly created collection right away
                         let add_req = CollectionEpisodeRequest { user_id, episode_id: ep_id, is_youtube: is_yt };
@@ -211,7 +262,6 @@ pub fn collection_picker_modal() -> Html {
                         members.set(set);
                         new_name.set(String::new());
                         show_new_input.set(false);
-                        let _ = &episode;
                     }
                     Err(e) => {
                         Dispatch::<NotificationState>::global().reduce_mut(|s| {
@@ -223,100 +273,86 @@ pub fn collection_picker_modal() -> Html {
         })
     };
 
-    let stop = Callback::from(|e: MouseEvent| e.stop_propagation());
-
     let search_term = (*search).to_lowercase();
     let filtered: Vec<Collection> = collections
         .iter()
+        // Multi-select has its own Save action, and the default collection here would leave
+        // saved badges stale.
+        .filter(|c| !(is_bulk && c.is_default))
         .filter(|c| search_term.is_empty() || c.name.to_lowercase().contains(&search_term))
         .cloned()
         .collect();
 
+    let title = if is_bulk {
+        i18n.t("collections.add_episodes_count").replace("{count}", &bulk.len().to_string())
+    } else {
+        i18n.t("collections.add_to_collection").to_string()
+    };
     html! {
-        <div class="fixed inset-0 z-50 overflow-y-auto bg-black bg-opacity-25" onclick={close.clone()}>
-            <div class="flex min-h-full items-center justify-center p-4">
-                <div class="modal-container relative w-full max-w-md rounded-lg shadow" onclick={stop}>
-                    <div class="flex items-center justify-between p-4 md:p-5 border-b rounded-t">
-                        <h3 class="text-xl font-semibold">{ i18n.t("collections.add_to_collection") }</h3>
-                        <button onclick={close.clone()} class="text-gray-400 bg-transparent rounded-lg text-sm w-8 h-8 inline-flex justify-center items-center">
-                            <i class="ph ph-x text-xl"></i>
-                        </button>
-                    </div>
-                    <div class="p-4 md:p-5">
-                        {
-                            if *loading {
-                                html! { <div class="flex justify-center p-4"><i class="ph ph-spinner text-2xl"></i></div> }
-                            } else {
-                                html! {
-                                    <>
-                                        <div class="sp-input mb-3">
-                                            <i class="ph ph-magnifying-glass sp-search-ico"></i>
-                                            <input
-                                                type="text"
-                                                placeholder={i18n.t("collections.search_collections")}
-                                                value={(*search).clone()}
-                                                oninput={let search = search.clone(); Callback::from(move |e: InputEvent| {
-                                                    let input: web_sys::HtmlInputElement = e.target_unchecked_into();
-                                                    search.set(input.value());
-                                                })}
-                                            />
-                                        </div>
-                                        <ul class="max-h-64 overflow-y-auto mb-2">
-                                            {
-                                                filtered.iter().map(|c| {
-                                                    let is_member = members.contains(&c.collection_id);
-                                                    let onclick = make_toggle(c.collection_id, is_member);
-                                                    html! {
-                                                        <li class="dropdown-option flex items-center gap-2" {onclick}>
-                                                            <i class={classes!("ph", if is_member { "ph-check-square" } else { "ph-square" }, "text-xl")}></i>
-                                                            <i class={classes!("ph", c.icon.clone())}></i>
-                                                            <span>{ c.name.clone() }</span>
-                                                            {
-                                                                if c.is_default {
-                                                                    html! { <span class="text-secondary text-sm">{ format!(" ({})", i18n.t("collections.default")) }</span> }
-                                                                } else { html! {} }
-                                                            }
-                                                        </li>
-                                                    }
-                                                }).collect::<Html>()
-                                            }
-                                        </ul>
-                                        {
-                                            if *show_new_input {
-                                                html! {
-                                                    <div class="flex items-center gap-2">
-                                                        <input
-                                                            type="text"
-                                                            class="search-bar-input border text-sm rounded-lg block w-full p-2.5"
-                                                            placeholder={i18n.t("collections.collection_name")}
-                                                            value={(*new_name).clone()}
-                                                            oninput={let new_name = new_name.clone(); Callback::from(move |e: InputEvent| {
-                                                                let input: web_sys::HtmlInputElement = e.target_unchecked_into();
-                                                                new_name.set(input.value());
-                                                            })}
-                                                        />
-                                                        <button onclick={on_create_new} class="download-button">{ i18n.t("collections.create") }</button>
-                                                    </div>
-                                                }
-                                            } else {
-                                                html! {
-                                                    <button
-                                                        class="dropdown-option flex items-center gap-2 w-full"
-                                                        onclick={let show_new_input = show_new_input.clone(); Callback::from(move |_| show_new_input.set(true))}
-                                                    >
-                                                        <i class="ph ph-plus"></i>
-                                                        <span>{ i18n.t("collections.new_collection") }</span>
-                                                    </button>
-                                                }
-                                            }
-                                        }
-                                    </>
-                                }
-                            }
-                        }
-                    </div>
+        <Modal
+            title={title}
+            icon={Some(AttrValue::Static("ph-folder-simple-plus"))}
+            size={ModalSize::Sm}
+            on_close={close.clone()}
+        >
+            if *loading {
+                <div class="pm-list-empty"><span class="pm-spinner"></span></div>
+            } else {
+                <div class="sp-input">
+                    <i class="ph ph-magnifying-glass sp-search-ico"></i>
+                    <input
+                        type="text"
+                        placeholder={i18n.t("collections.search_collections")}
+                        value={(*search).clone()}
+                        oninput={let search = search.clone(); Callback::from(move |e: InputEvent| {
+                            let input: web_sys::HtmlInputElement = e.target_unchecked_into();
+                            search.set(input.value());
+                        })}
+                    />
                 </div>
-            </div>
-        </div>
+                <div class="pm-list pm-list--scroll">
+                    { for filtered.iter().map(|c| {
+                        let is_member = members.contains(&c.collection_id);
+                        let onclick = make_toggle(c.collection_id, is_member, c.name.clone());
+                        html! {
+                            <button type="button" class={classes!("pm-list-item", (is_member && !is_bulk).then_some("is-selected"))} {onclick}>
+                                if !is_bulk {
+                                    <i class={classes!("ph", if is_member { "ph-check-square" } else { "ph-square" })}></i>
+                                }
+                                <i class={classes!("ph", c.icon.clone())}></i>
+                                <span class="pm-list-text">{ c.name.clone() }</span>
+                                if c.is_default {
+                                    <span class="pm-list-meta">{ i18n.t("collections.default") }</span>
+                                }
+                            </button>
+                        }
+                    }) }
+                    if *show_new_input {
+                        <div class="pm-list-item pm-inline pm-inline--fill" style="cursor:default;">
+                            <input
+                                type="text"
+                                class="input"
+                                placeholder={i18n.t("collections.collection_name")}
+                                value={(*new_name).clone()}
+                                oninput={let new_name = new_name.clone(); Callback::from(move |e: InputEvent| {
+                                    let input: web_sys::HtmlInputElement = e.target_unchecked_into();
+                                    new_name.set(input.value());
+                                })}
+                            />
+                            <button onclick={on_create_new} class="pm-btn pm-btn--sm pm-btn--primary">{ i18n.t("collections.create") }</button>
+                        </div>
+                    } else {
+                        <button
+                            type="button"
+                            class="pm-list-item"
+                            onclick={let show_new_input = show_new_input.clone(); Callback::from(move |_| show_new_input.set(true))}
+                        >
+                            <i class="ph ph-plus"></i>
+                            <span class="pm-list-text">{ i18n.t("collections.new_collection") }</span>
+                        </button>
+                    }
+                </div>
+            }
+        </Modal>
     }
 }

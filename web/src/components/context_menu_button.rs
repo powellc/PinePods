@@ -1,14 +1,12 @@
 use crate::components::context::{AppState, CollectionModalState, ContextMenuState, EpisodeStatusState, NotificationState};
 use crate::components::context::current_playing_anchor;
-#[cfg(not(feature = "server_build"))]
-use crate::components::context::UIState;
-#[cfg(not(feature = "server_build"))]
-use crate::pages::downloads_tauri::{
-    download_file, remove_episode_from_local_db, update_local_database, update_podcast_database,
-};
+use crate::desktop::DeviceDownloadItem;
 use crate::requests::episode::Episode;
 
 use crate::components::gen_funcs::format_error_message;
+use crate::components::remote_devices::device_label;
+use crate::requests::notify::toast_info;
+use crate::requests::now_playing::{play_on_device, NowPlayingState};
 use crate::requests::pod_req::{
     call_add_episode_to_collection, call_download_episode, call_get_collection_add_ui,
     call_get_collections, call_get_episode_collections, call_get_queued_episodes,
@@ -19,15 +17,11 @@ use crate::requests::pod_req::{
     QueuePodcastRequest, QueuedEpisodesResponse, SavePodcastRequest,
 };
 use std::collections::HashSet;
-#[cfg(not(feature = "server_build"))]
-use crate::requests::pod_req::{
-    call_get_episode_metadata, call_get_podcast_details, EpisodeRequest,
-};
 use gloo_events::{EventListener, EventListenerOptions};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlElement;
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use web_sys::{window, MouseEvent, TouchEvent};
 use yew::prelude::*;
 use yew::Callback;
@@ -40,6 +34,8 @@ pub enum PageType {
     Queue,
     Downloads,
     LocalDownloads,
+    /// The inbox: adds "Remove from inbox".
+    Inbox,
     Default,
 }
 
@@ -103,22 +99,48 @@ pub struct ContextButtonProps {
     pub active_collection_is_default: bool,
 }
 
+/// Fixed-position style placing the queue flyout beside the menu row the event came
+/// from, on the right unless that would run off screen.
+fn queue_flyout_style(e: &MouseEvent) -> Option<String> {
+    let target = e.current_target()?.dyn_into::<web_sys::Element>().ok()?;
+    let row = target.closest("li").ok().flatten()?;
+    let rect = row.get_bounding_client_rect();
+    let viewport = web_sys::window()?.inner_width().ok()?.as_f64()?;
+    let side = if rect.right() + 190.0 > viewport {
+        format!("right: {}px;", (viewport - rect.left()).round())
+    } else {
+        format!("left: {}px;", rect.right().round())
+    };
+    Some(format!("position: fixed; top: {}px; {}", rect.top().round(), side))
+}
+
 #[function_component(ContextMenuButton)]
 pub fn context_button(props: &ContextButtonProps) -> Html {
     let (i18n, _) = use_translation();
     let i18n_remove_downloaded_episode = i18n.t("context_menu_button.remove_downloaded_episode").to_string();
     let i18n_download_episode = i18n.t("context_menu_button.download_episode").to_string();
-    #[cfg(not(feature = "server_build"))]
-    let i18n_delete_local_download = i18n.t("context_menu_button.delete_local_download").to_string();
-    #[cfg(not(feature = "server_build"))]
-    let i18n_local_download = i18n.t("context_menu_button.local_download").to_string();
     let i18n_remove_from_queue = i18n.t("context_menu_button.remove_from_queue").to_string();
     let i18n_queue_episode = i18n.t("context_menu_button.queue_episode").to_string();
+    let i18n_add_to_top = i18n.t("context_menu_button.add_to_top_of_queue").to_string();
+    let i18n_add_to_bottom = i18n.t("context_menu_button.add_to_bottom_of_queue").to_string();
     let i18n_remove_from_saved_episodes = i18n.t("context_menu_button.remove_from_saved_episodes").to_string();
     let i18n_save_episode = i18n.t("context_menu_button.save_episode").to_string();
     let i18n_mark_episode_incomplete = i18n.t("context_menu_button.mark_episode_incomplete").to_string();
     let i18n_mark_episode_complete = i18n.t("context_menu_button.mark_episode_complete").to_string();
     let i18n_add_to_collection = i18n.t("collections.add_to_collection").to_string();
+    let i18n_play_on = i18n.t("remote_devices.play_on").to_string();
+    let i18n_playing_on = i18n.t("remote_devices.playing_on").to_string();
+    // Other devices that can start an episode, as (id, label, type). Selecting just
+    // these keeps the many context-menu instances on a page from re-rendering on
+    // every position report.
+    let play_on_targets = use_selector(|s: &NowPlayingState| {
+        s.devices
+            .iter()
+            .filter(|d| d.supports("play_episode"))
+            .map(|d| (d.device_id.clone(), device_label(d), d.device_type.clone()))
+            .collect::<Vec<_>>()
+    });
+    let play_on_open = use_state(|| false);
     // None = closed; Some((top, right_edge)) = open at this fixed viewport position.
     // Single state ensures the dropdown never renders at a stale position.
     let dropdown_state = use_state(|| Option::<(i32, i32)>::None);
@@ -154,10 +176,6 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
     });
     let is_downloaded_sel = use_selector(move |state: &EpisodeStatusState| {
         state.downloaded_episodes.is_server_download(check_episode_id)
-    });
-    #[cfg(not(feature = "server_build"))]
-    let is_locally_downloaded_sel = use_selector(move |state: &EpisodeStatusState| {
-        state.downloaded_episodes.is_local_download(check_episode_id)
     });
     let is_completed_sel = use_selector(move |state: &EpisodeStatusState| {
         state.completed_episodes.contains(&check_episode_id)
@@ -368,7 +386,7 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
     // let server_name = server_name.clone();
     let on_add_to_queue = {
         let episode = props.episode.clone();
-        Callback::from(move |_| {
+        Callback::from(move |position: Option<String>| {
             let server_name_copy = queue_server_name.clone();
             let api_key_copy = queue_api_key.clone();
             let episode_clone = episode.clone();
@@ -380,6 +398,7 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
                 is_youtube: episode.is_youtube,
                 playing_episode_id,
                 playing_is_youtube,
+                position,
             };
             let server_name = server_name_copy; // replace with the actual server name
             let api_key = api_key_copy; // replace with the actual API key
@@ -437,6 +456,7 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
                 is_youtube: episode.is_youtube,
                 playing_episode_id: None,
                 playing_is_youtube: None,
+                position: None,
             };
             let server_name = server_name_copy; // replace with the actual server name
             let api_key = api_key_copy; // replace with the actual API key
@@ -487,7 +507,33 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
             if is_queued {
                 on_remove_queued_episode.emit(e);
             } else {
-                on_add_to_queue.emit(());
+                on_add_to_queue.emit(None);
+            }
+        })
+    };
+
+    // Hovering "Queue Episode" opens a flyout to pick top or bottom; a plain click
+    // uses the user's default, and the caret opens it on touch screens.
+    let queue_flyout = use_state(|| Option::<String>::None);
+    let open_queue_flyout = {
+        let queue_flyout = queue_flyout.clone();
+        Callback::from(move |e: MouseEvent| {
+            if let Some(style) = queue_flyout_style(&e) {
+                queue_flyout.set(Some(style));
+            }
+        })
+    };
+    let close_queue_flyout = {
+        let queue_flyout = queue_flyout.clone();
+        Callback::from(move |_: MouseEvent| queue_flyout.set(None))
+    };
+    // Only opens: a tap fires mouseenter first, so toggling would close it again.
+    let toggle_queue_flyout = {
+        let queue_flyout = queue_flyout.clone();
+        Callback::from(move |e: MouseEvent| {
+            e.stop_propagation();
+            if let Some(style) = queue_flyout_style(&e) {
+                queue_flyout.set(Some(style));
             }
         })
     };
@@ -695,8 +741,6 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
 
     let is_downloaded = *is_downloaded_sel;
 
-    #[cfg(not(feature = "server_build"))]
-    let is_locally_downloaded = *is_locally_downloaded_sel;
 
     let on_toggle_download = {
         let on_download = on_server_download_episode.clone();
@@ -710,171 +754,6 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
         })
     };
 
-    #[cfg(not(feature = "server_build"))]
-    let on_local_episode_download = {
-        let episode = props.episode.clone();
-        let server_name_copy = server_name.clone();
-        let api_key_copy = api_key.clone();
-        let user_id_copy = user_id.clone();
-
-        Callback::from(move |_| {
-            let episode_id = episode.episodeid;
-            let request = EpisodeRequest {
-                episode_id,
-                user_id: user_id_copy.unwrap(),
-                person_episode: false,
-                is_youtube: episode.is_youtube,
-            };
-            let server_name = server_name_copy.clone().unwrap();
-            let ep_api_key = api_key_copy.clone().flatten();
-            let api_key = api_key_copy.clone().flatten();
-
-            let episode = episode.clone();
-            let future = async move {
-                match call_get_episode_metadata(&server_name, ep_api_key, &request).await {
-                    Ok(episode_info) => {
-                        let audio_url = episode_info.episodeurl.clone();
-                        let artwork_url = episode_info.episodeartwork.clone();
-                        let podcast_id = episode_info.podcastid.clone();
-                        let filename = format!("episode_{}.mp3", episode_id);
-                        let artwork_filename = format!("artwork_{}.jpg", episode_id);
-                        Dispatch::<EpisodeStatusState>::global().reduce_mut(|state| {
-                            state.downloaded_episodes.push_local(episode);
-                        });
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.info_message = Some(format!("Episode download queued!"));
-                        });
-                        // Download audio
-                        match download_file(audio_url, filename.clone()).await {
-                            Ok(_) => {}
-                            Err(e) => {
-                                let formatted_error = format_error_message(&format!("{:?}", e));
-                                Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                    state.error_message = Some(format!(
-                                        "Failed to download episode audio: {}",
-                                        formatted_error.clone()
-                                    ))
-                                });
-                                web_sys::console::log_1(&format!("audio fail: {:?}", e).into());
-                            }
-                        }
-
-                        // Download artwork
-                        if let Err(e) = download_file(artwork_url, artwork_filename.clone()).await {
-                            let formatted_error = format_error_message(&format!("{:?}", e));
-                            Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                state.error_message = Some(format!(
-                                    "Failed to download episode artwork: {}",
-                                    formatted_error.clone()
-                                ))
-                            });
-                            web_sys::console::log_1(&format!("art fail: {:?}", e).into());
-                        }
-
-                        // Update local JSON database
-                        if let Err(e) = update_local_database(episode_info.clone()).await {
-                            let formatted_error = format_error_message(&format!("{:?}", e));
-                            Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                state.error_message = Some(format!(
-                                    "Failed to update local database: {}",
-                                    formatted_error.clone()
-                                ))
-                            });
-                            web_sys::console::log_1(
-                                &format!("Unable to parse Podcasts: {:?}", e).into(),
-                            );
-                        }
-
-                        // Fetch and update local podcast metadata
-                        match call_get_podcast_details(
-                            &server_name,
-                            &api_key.unwrap(),
-                            user_id_copy.unwrap(),
-                            podcast_id,
-                        )
-                        .await
-                        {
-                            Ok(podcast_details) => {
-                                if let Err(e) = update_podcast_database(podcast_details).await {
-                                    let formatted_error =
-                                        format_error_message(&format!("{:?}", e));
-                                    Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                        state.error_message = Some(format!(
-                                            "Failed to update podcast database: {}",
-                                            formatted_error
-                                        ))
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                let formatted_error = format_error_message(&e.to_string());
-                                Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                    state.error_message = Some(format!(
-                                        "Failed to fetch podcast metadata: {:?}",
-                                        formatted_error
-                                    ))
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let formatted_error = format_error_message(&e.to_string());
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.error_message = Some(format!("s {:?}", formatted_error))
-                        });
-                    }
-                }
-            };
-
-            wasm_bindgen_futures::spawn_local(future);
-        })
-    };
-
-    #[cfg(not(feature = "server_build"))]
-    let on_remove_locally_downloaded_episode = {
-        let episode = props.episode.clone();
-
-        Callback::from(move |_: MouseEvent| {
-            let ui_state = Dispatch::<UIState>::global();
-            let episode_id = episode.episodeid;
-
-            let future = async move {
-                let filename = format!("episode_{}.mp3", episode_id);
-
-                match remove_episode_from_local_db(episode_id).await {
-                    Ok(_) => {
-                        Dispatch::<EpisodeStatusState>::global().reduce_mut(|state| {
-                            state.downloaded_episodes.remove_local(episode_id);
-                        });
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.info_message =
-                                Some(format!("Local episode {} deleted!", filename));
-                        });
-
-                        // Update local_download_increment in ui_state
-                        ui_state.reduce_mut(|state| {
-                            if let Some(increment) = state.local_download_increment.as_mut() {
-                                *increment += 1;
-                            } else {
-                                state.local_download_increment = Some(1);
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        let formatted_error = format_error_message(&format!("{:?}", e));
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.error_message = Some(format!(
-                                "Failed to download episode audio: {}",
-                                formatted_error
-                            ))
-                        });
-                    }
-                }
-            };
-
-            wasm_bindgen_futures::spawn_local(future);
-        })
-    };
 
     let uncomplete_api_key = api_key.clone();
     let uncomplete_server_name = server_name.clone();
@@ -1016,70 +895,63 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
         })
     };
 
-    #[cfg(feature = "server_build")]
-    let download_button = html! {
-        <li class="dropdown-option" onclick={wrap_action(on_toggle_download.clone())}>
-            { if is_downloaded { &i18n_remove_downloaded_episode } else { &i18n_download_episode } }
-        </li>
+    let queue_item = if is_queued {
+        html! {
+            <li class="dropdown-option" onclick={wrap_action(on_toggle_queue.clone())}>
+                { &i18n_remove_from_queue }
+            </li>
+        }
+    } else {
+        let add_at = |position: &str| {
+            let on_add = on_add_to_queue.clone();
+            let position = position.to_string();
+            wrap_action(Callback::from(move |_: MouseEvent| on_add.emit(Some(position.clone()))))
+        };
+        html! {
+            <li
+                class="dropdown-option ep-context-has-flyout"
+                onclick={wrap_action(on_toggle_queue.clone())}
+                onmouseenter={open_queue_flyout.clone()}
+                onmouseleave={close_queue_flyout.clone()}
+            >
+                <span>{ &i18n_queue_episode }</span>
+                <i class="ph ph-caret-right ep-context-flyout-caret" onclick={toggle_queue_flyout.clone()}></i>
+                if let Some(style) = (*queue_flyout).clone() {
+                    <ul class="ep-context-menu ep-context-menu-list ep-context-flyout" {style}>
+                        <li class="dropdown-option" onclick={add_at("top")}>{ &i18n_add_to_top }</li>
+                        <li class="dropdown-option" onclick={add_at("bottom")}>{ &i18n_add_to_bottom }</li>
+                    </ul>
+                }
+            </li>
+        }
     };
 
-    #[cfg(not(feature = "server_build"))]
+    let device_download_item = html! {
+        <DeviceDownloadItem episode={props.episode.clone()} on_done={close_dropdown.clone()} />
+    };
+
     let download_button = html! {
         <>
             <li class="dropdown-option" onclick={wrap_action(on_toggle_download.clone())}>
                 { if is_downloaded { &i18n_remove_downloaded_episode } else { &i18n_download_episode } }
             </li>
-            {
-                if is_locally_downloaded {
-                    html! {
-                        <li class="dropdown-option" onclick={wrap_action(on_remove_locally_downloaded_episode.clone())}>
-                            { &i18n_delete_local_download }
-                        </li>
-                    }
-                } else {
-                    html! {
-                        <li class="dropdown-option" onclick={wrap_action(on_local_episode_download.clone())}>
-                            { &i18n_local_download }
-                        </li>
-                    }
-                }
-            }
+            { device_download_item.clone() }
         </>
     };
 
-    #[cfg(not(feature = "server_build"))]
     let local_download_options = html! {
         <>
-            <li class="dropdown-option" onclick={wrap_action(on_toggle_queue.clone())}>
-                { if is_queued { &i18n_remove_from_queue } else { &i18n_queue_episode } }
-            </li>
+            { queue_item.clone() }
             <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
                 { if is_saved { &i18n_remove_from_saved_episodes } else { &i18n_save_episode } }
             </li>
             <li class="dropdown-option" onclick={wrap_action(on_toggle_download.clone())}>
                 { if is_downloaded { &i18n_remove_downloaded_episode } else { &i18n_download_episode } }
             </li>
-            {
-                if is_locally_downloaded {
-                    html! {
-                        <li class="dropdown-option" onclick={wrap_action(on_remove_locally_downloaded_episode.clone())}>
-                            { &i18n_delete_local_download }
-                        </li>
-                    }
-                } else {
-                    html! {
-                        <li class="dropdown-option" onclick={wrap_action(on_local_episode_download.clone())}>
-                            { &i18n_local_download }
-                        </li>
-                    }
-                }
-            }
+            { device_download_item.clone() }
             <li class="dropdown-option" onclick={wrap_action(on_toggle_complete.clone())}>{ if is_completed { &i18n_mark_episode_incomplete } else { &i18n_mark_episode_complete } }</li>
         </>
     };
-
-    #[cfg(feature = "server_build")]
-    let local_download_options = html! {};
 
     // ---- Add to Collection (modal or submenu) ----
     // Modal mode opens the single global picker overlay via its store.
@@ -1092,6 +964,7 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
             Dispatch::<CollectionModalState>::global().reduce_mut(move |s| {
                 s.open = true;
                 s.episode = Some(episode);
+                s.bulk_episodes.clear();
             });
         })
     };
@@ -1252,16 +1125,89 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
         </>
     };
 
-    let action_buttons = match props.page_type {
+    // "Play on ▸ <device>": start this episode on another device (it resumes from
+    // the server-stored position). Hidden when no other device is connected.
+    let play_on_section = if play_on_targets.is_empty() {
+        html! {}
+    } else {
+        let toggle = {
+            let play_on_open = play_on_open.clone();
+            Callback::from(move |e: MouseEvent| {
+                e.stop_propagation();
+                play_on_open.set(!*play_on_open);
+            })
+        };
+        html! {
+            <>
+                <li class="dropdown-option" onclick={toggle}>
+                    { &i18n_play_on }
+                    <i class="ph ph-caret-right" style="float:right"></i>
+                </li>
+                if *play_on_open {
+                    { for play_on_targets.iter().map(|(id, label, device_type)| {
+                        let id = id.clone();
+                        let ep_id = props.episode.episodeid;
+                        let is_yt = props.episode.is_youtube;
+                        let toast = i18n_playing_on.replace("{name}", label);
+                        let onclick = wrap_action(Callback::from(move |_: MouseEvent| {
+                            play_on_device(&id, ep_id, is_yt);
+                            toast_info(&Dispatch::<NotificationState>::global(), toast.clone());
+                        }));
+                        html! {
+                            <li class="dropdown-option flex items-center gap-2" style="padding-left:1.5rem;" {onclick}>
+                                <i class={crate::components::remote_devices::device_icon(device_type)}></i>
+                                <span>{ label.clone() }</span>
+                            </li>
+                        }
+                    }) }
+                }
+            </>
+        }
+    };
+
+    // ---- Labels and the inbox ----
+    let labels_item = {
+        let episode = props.episode.clone();
+        let label = i18n.t("labels.labels_menu").to_string();
+        html! {
+            <li class="dropdown-option" onclick={wrap_action(Callback::from(move |_: MouseEvent| {
+                crate::components::labels::open_picker(vec![crate::requests::inbox_req::EpisodeRef::from(&episode)]);
+            }))}>{ label }</li>
+        }
+    };
+    let dismiss_item = {
+        let episode = props.episode.clone();
+        let on_episode_removed = props.on_episode_removed.clone();
+        let label = i18n.t("inbox.remove_from_inbox").to_string();
+        html! {
+            <li class="dropdown-option" onclick={wrap_action(Callback::from(move |_: MouseEvent| {
+                let on_episode_removed = on_episode_removed.clone();
+                let id = episode.episodeid;
+                crate::components::inbox_actions::run(
+                    crate::components::inbox_actions::InboxAction::Dismiss,
+                    episode.clone(),
+                    move || on_episode_removed.emit(id),
+                );
+            }))}>{ label }</li>
+        }
+    };
+
+    // Signed out (desktop offline listening) only this computer's downloads can be managed;
+    // everything else needs the server.
+    let signed_in = user_id.is_some() && server_name.is_some();
+    let action_buttons = if !signed_in {
+        device_download_item.clone()
+    } else {
+        match props.page_type {
         PageType::Saved => html! {
             <>
-                <li class="dropdown-option" onclick={wrap_action(on_toggle_queue.clone())}>
-                    { if is_queued { &i18n_remove_from_queue } else { &i18n_queue_episode } }
-                </li>
+                { play_on_section.clone() }
+                { queue_item.clone() }
                 <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
                     { &i18n_remove_from_saved_episodes }
                 </li>
                 { add_to_collection_section.clone() }
+                { labels_item.clone() }
                 {
                     download_button.clone()
                 }
@@ -1272,12 +1218,14 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
         },
         PageType::Queue => html! {
             <>
+                { play_on_section.clone() }
                 <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
                     { if is_saved { &i18n_remove_from_saved_episodes } else { &i18n_save_episode } }
                 </li>
                 <li class="dropdown-option" onclick={wrap_action(on_remove_queued_episode.clone())}>
                     { &i18n_remove_from_queue }
                 </li>
+                { labels_item.clone() }
                 {
                     download_button.clone()
                 }
@@ -1286,13 +1234,13 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
         },
         PageType::Downloads => html! {
             <>
-                <li class="dropdown-option" onclick={wrap_action(on_toggle_queue.clone())}>
-                    { if is_queued { &i18n_remove_from_queue } else { &i18n_queue_episode } }
-                </li>
+                { play_on_section.clone() }
+                { queue_item.clone() }
                 <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
                     { if is_saved { &i18n_remove_from_saved_episodes } else { &i18n_save_episode } }
                 </li>
                 { add_to_collection_section.clone() }
+                { labels_item.clone() }
                 {
                     download_button.clone()
                 }
@@ -1303,23 +1251,41 @@ pub fn context_button(props: &ContextButtonProps) -> Html {
             <>
                 { local_download_options }
                 { add_to_collection_section.clone() }
+                { labels_item.clone() }
             </>
         },
-        PageType::Default => html! {
+        PageType::Inbox => html! {
             <>
-                <li class="dropdown-option" onclick={wrap_action(on_toggle_queue.clone())}>
-                    { if is_queued { &i18n_remove_from_queue } else { &i18n_queue_episode } }
-                </li>
+                { play_on_section.clone() }
+                { dismiss_item.clone() }
+                { queue_item.clone() }
                 <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
                     { if is_saved { &i18n_remove_from_saved_episodes } else { &i18n_save_episode } }
                 </li>
                 { add_to_collection_section.clone() }
+                { labels_item.clone() }
                 {
                     download_button.clone()
                 }
                 <li class="dropdown-option" onclick={wrap_action(on_toggle_complete.clone())}>{ if is_completed { &i18n_mark_episode_incomplete } else { &i18n_mark_episode_complete } }</li>
             </>
         },
+        PageType::Default => html! {
+            <>
+                { play_on_section.clone() }
+                { queue_item.clone() }
+                <li class="dropdown-option" onclick={wrap_action(on_toggle_save.clone())}>
+                    { if is_saved { &i18n_remove_from_saved_episodes } else { &i18n_save_episode } }
+                </li>
+                { add_to_collection_section.clone() }
+                { labels_item.clone() }
+                {
+                    download_button.clone()
+                }
+                <li class="dropdown-option" onclick={wrap_action(on_toggle_complete.clone())}>{ if is_completed { &i18n_mark_episode_incomplete } else { &i18n_mark_episode_complete } }</li>
+            </>
+        },
+        }
     };
 
     let block_row_activation = Callback::from(|e: MouseEvent| e.stop_propagation());

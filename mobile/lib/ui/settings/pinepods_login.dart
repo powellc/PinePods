@@ -4,11 +4,13 @@ import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
 import 'package:pinepods_mobile/l10n/L.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/services/pinepods/login_service.dart';
-import 'package:pinepods_mobile/ui/widgets/restart_widget.dart';
+import 'package:pinepods_mobile/bloc/podcast/audio_bloc.dart';
+import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:pinepods_mobile/ui/settings/settings_section_label.dart';
 import 'package:provider/provider.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
 
 class PinepodsLoginWidget extends StatefulWidget {
   const PinepodsLoginWidget({Key? key}) : super(key: key);
@@ -65,14 +67,14 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
         _usernameController.text.isEmpty ||
         _passwordController.text.isEmpty)) {
       setState(() {
-        _errorMessage = 'Please fill in all fields';
+        _errorMessage = L.of(context)!.fill_in_all_fields;
       });
       return;
     }
 
     if (_showMfaField && _mfaController.text.isEmpty) {
       setState(() {
-        _errorMessage = 'Please enter your MFA code';
+        _errorMessage = L.of(context)!.enter_mfa_code;
       });
       return;
     }
@@ -112,7 +114,7 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
           });
         } else {
           setState(() {
-            _errorMessage = result.errorMessage ?? 'MFA verification failed';
+            _errorMessage = result.errorMessage ?? L.of(context)!.mfa_verification_failed;
             _isLoading = false;
           });
         }
@@ -149,18 +151,18 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
             _tempMfaSessionToken = result.mfaSessionToken;
             _showMfaField = true;
             _isLoading = false;
-            _errorMessage = 'Please enter your MFA code';
+            _errorMessage = L.of(context)!.enter_mfa_code;
           });
         } else {
           setState(() {
-            _errorMessage = result.errorMessage ?? 'Login failed';
+            _errorMessage = result.errorMessage ?? L.of(context)!.login_failed;
             _isLoading = false;
           });
         }
       }
     } catch (e) {
       setState(() {
-        _errorMessage = 'Error: ${e.toString()}';
+        _errorMessage = L.of(context)!.error_with_detail(e.toString());
         _isLoading = false;
       });
     }
@@ -178,29 +180,25 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
     });
   }
 
-  void _logOut() async {
-    var settingsBloc = Provider.of<SettingsBloc>(context, listen: false);
+  void _logOut() {
+    final settingsBloc = Provider.of<SettingsBloc>(context, listen: false);
+    final navigator = Navigator.of(context);
 
-    // Clear all PinePods user data
+    // Nothing from this account should keep playing or reporting.
+    Provider.of<AudioBloc>(context, listen: false).transitionState(TransitionState.stop);
+    LocalDownloadUtils.clearCache();
+
+    // AuthWrapper swaps the home route to the login screen as soon as these
+    // clear (the now-playing socket also disconnects off the same stream).
     settingsBloc.setPinepodsServer(null);
     settingsBloc.setPinepodsApiKey(null);
     settingsBloc.setPinepodsUserId(null);
     settingsBloc.setPinepodsUsername(null);
     settingsBloc.setPinepodsEmail(null);
 
-    setState(() {
-      _isLoggedIn = false;
-      _connectedServer = null;
-    });
-
-    // Wait for the settings to be processed and then restart the app
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future.delayed(const Duration(milliseconds: 100));
-      if (mounted) {
-        // Restart the entire app to reset all state
-        RestartWidget.restartApp(context);
-      }
-    });
+    // Settings is pushed above home; drop back to the root so the login screen
+    // is what's actually showing.
+    navigator.popUntil((route) => route.isFirst);
   }
 
   @override
@@ -209,16 +207,16 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SettingsDividerLabel(label: 'PinePods Server'),
+        SettingsDividerLabel(label: L.of(context)!.pinepods_server),
         const Divider(),
         if (_isLoggedIn) ...[
           // Show connected status
           ListTile(
-            title: const Text('PinePods Connection'),
+            title: Text(L.of(context)!.pinepods_connection),
             subtitle: Text(_connectedServer ?? ''),
             trailing: TextButton(
               onPressed: _logOut,
-              child: const Text('Log Out'),
+              child: Text(L.of(context)!.log_out),
             ),
           ),
         ] else ...[
@@ -230,23 +228,23 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
               children: [
                 TextField(
                   controller: _serverController,
-                  decoration: const InputDecoration(
-                    labelText: 'Server URL',
+                  decoration: InputDecoration(
+                    labelText: L.of(context)!.server_url,
                     hintText: 'https://your-pinepods-server.com',
                   ),
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _usernameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Username',
+                  decoration: InputDecoration(
+                    labelText: L.of(context)!.username,
                   ),
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _passwordController,
-                  decoration: const InputDecoration(
-                    labelText: 'Password',
+                  decoration: InputDecoration(
+                    labelText: L.of(context)!.password,
                   ),
                   obscureText: true,
                   enabled: !_showMfaField,
@@ -257,12 +255,12 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
                   TextField(
                     controller: _mfaController,
                     decoration: InputDecoration(
-                      labelText: 'MFA Code',
-                      hintText: 'Enter 6-digit code',
+                      labelText: L.of(context)!.mfa_code,
+                      hintText: L.of(context)!.mfa_code_hint,
                       suffixIcon: IconButton(
-                        icon: const Icon(Icons.close),
+                        icon: const Icon(PhosphorIconsRegular.x),
                         onPressed: _resetMfa,
-                        tooltip: 'Cancel MFA',
+                        tooltip: L.of(context)!.cancel_mfa,
                       ),
                     ),
                     keyboardType: TextInputType.number,
@@ -289,7 +287,7 @@ class _PinepodsLoginWidgetState extends State<PinepodsLoginWidget> {
                         strokeWidth: 2,
                       ),
                     )
-                        : Text(_showMfaField ? 'Verify MFA Code' : 'Connect'),
+                        : Text(_showMfaField ? 'Verify MFA Code' : L.of(context)!.connect),
                   ),
                 ),
               ],

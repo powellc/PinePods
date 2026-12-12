@@ -8,11 +8,12 @@
 use crate::components::context::{AppState, NotificationState};
 use crate::requests::pod_req::{
     call_ai_pull_model, call_get_ai_models, call_get_ai_settings, call_get_ai_status_full,
-    call_update_ai_settings, AiModels, AiPullModelRequest, AiSettingsUpdate, AiStatus,
+    call_set_ai_enabled, call_update_ai_settings, AiModels, AiPullModelRequest, AiSettingsUpdate, AiStatus,
 };
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
+use crate::components::modal::Modal;
 use yewdux::prelude::*;
 
 #[function_component(AiSettings)]
@@ -103,7 +104,7 @@ pub fn ai_settings() -> Html {
         }
     };
 
-    let connection_badge = if ai_status.available {
+    let connection_badge = if ai_status.connected {
         html! { <span style="color:var(--success-color);font-weight:500;">{ i18n.t("ai_settings.connected") }</span> }
     } else if *checked {
         html! { <span style="color:var(--error-color);font-weight:500;">{ i18n.t("ai_settings.not_connected") }</span> }
@@ -186,9 +187,9 @@ pub fn ai_settings() -> Html {
             let kind = (*pull_kind).clone();
             let request = AiPullModelRequest {
                 kind: kind.clone(),
-                model: (*pull_model).clone(),
-                repo: Some((*pull_repo).clone()).filter(|s| !s.is_empty()),
-                filename: Some((*pull_filename).clone()).filter(|s| !s.is_empty()),
+                model: pull_model.trim().to_string(),
+                repo: Some(pull_repo.trim().to_string()).filter(|s| !s.is_empty()),
+                filename: Some(pull_filename.trim().to_string()).filter(|s| !s.is_empty()),
                 url: if kind == "ollama" { Some((*llm_url).clone()).filter(|s| !s.is_empty()) } else { None },
             };
             let (started, err) = (started.clone(), err.clone());
@@ -202,6 +203,52 @@ pub fn ai_settings() -> Html {
             }
         })
     };
+
+    let toggling = use_state(|| false);
+    let on_toggle_enabled = {
+        let server_name = server_name.clone();
+        let api_key = api_key.clone();
+        let ai_status = ai_status.clone();
+        let toggling = toggling.clone();
+        let refresh = refresh.clone();
+        let err_msg = i18n.t("ai_settings.save_error").to_string();
+        Callback::from(move |_: MouseEvent| {
+            let Some(server_name) = server_name.clone() else { return };
+            let api_key = api_key.clone();
+            let enabled = !ai_status.enabled;
+            let (toggling, refresh, err_msg) = (toggling.clone(), refresh.clone(), err_msg.clone());
+            toggling.set(true);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(e) = call_set_ai_enabled(&server_name, &api_key, enabled).await {
+                    Dispatch::<NotificationState>::global()
+                        .reduce_mut(|s| s.error_message = Some(format!("{}: {}", err_msg, e)));
+                }
+                toggling.set(false);
+                refresh.set(*refresh + 1);
+            });
+        })
+    };
+
+    let enabled_row = html! {
+        <div class="settings-row">
+            <div>
+                <div class="settings-row-label">{ i18n.t("ai_settings.enable_ai") }</div>
+                <div class="settings-row-desc">{ i18n.t("ai_settings.enable_ai_desc") }</div>
+            </div>
+            <div class="settings-row-control">
+                <label class="toggle">
+                    <input type="checkbox" checked={ai_status.enabled} disabled={*toggling || !*checked}
+                        onclick={on_toggle_enabled} />
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                </label>
+            </div>
+        </div>
+    };
+
+    // Turned off: admins get only the switch back on; nothing else AI is shown.
+    if !ai_status.enabled {
+        return if *is_admin { enabled_row } else { html! {} };
+    }
 
     // Live AI job queue (transcription, ad detection, model pulls).
     let ai_tasks: Vec<_> = notif_state
@@ -218,11 +265,6 @@ pub fn ai_settings() -> Html {
         let queue_open = queue_open.clone();
         Callback::from(move |_: MouseEvent| queue_open.set(true))
     };
-    let close_queue = {
-        let queue_open = queue_open.clone();
-        Callback::from(move |_: MouseEvent| queue_open.set(false))
-    };
-    let stop = Callback::from(|e: MouseEvent| e.stop_propagation());
 
     // The list of job rows shared by the modal body (empty-state handled by caller).
     let job_rows: Html = ai_tasks
@@ -276,11 +318,11 @@ pub fn ai_settings() -> Html {
 
     html! {
         <>
+            if *is_admin { { enabled_row } }
             // ---- Service status ----
             <div class="settings-row">
                 <div>
                     <div class="settings-row-label">{ i18n.t("ai_settings.ai_service") }</div>
-                    <div class="settings-row-desc">{ i18n.t("ai_settings.intro") }</div>
                 </div>
                 <div class="settings-row-control">{ connection_badge }</div>
             </div>
@@ -309,9 +351,15 @@ pub fn ai_settings() -> Html {
 
                             // ---- Ad detection ----
                             <div class="settings-section-subhead">{ i18n.t("ai_settings.section_ad_detection") }</div>
+                            <div class="settings-row">
+                                <div class="ep-ad-notice" style="margin-top:0;">
+                                    <i class="ph ph-info"></i>
+                                    <div class="ep-ad-notice-body"><span>{ i18n.t("ai_settings.dynamic_ads_note") }</span></div>
+                                </div>
+                            </div>
                             {
                                 // Ad removal has no default model — tell the admin how to enable it.
-                                if ai_status.available && !ai_status.ad_removal_ready {
+                                if ai_status.connected && !ai_status.ad_removal_ready {
                                     html! {
                                         <div class="settings-row">
                                             <div><div class="settings-row-desc">{ i18n.t("ai_settings.ad_removal_hint") }</div></div>
@@ -448,28 +496,22 @@ pub fn ai_settings() -> Html {
             {
                 if *queue_open {
                     html! {
-                        <div class="fixed inset-0 z-50 overflow-y-auto bg-black bg-opacity-25" onclick={close_queue.clone()}>
-                            <div class="flex min-h-full items-center justify-center p-4">
-                                <div class="modal-container relative w-full max-w-md rounded-lg shadow" onclick={stop}>
-                                    <div class="flex items-center justify-between p-4 md:p-5 border-b rounded-t">
-                                        <h3 class="text-xl font-semibold">{ i18n.t("ai_settings.queue") }</h3>
-                                        <button onclick={close_queue.clone()} aria-label={i18n.t("common.close_modal")}
-                                            class="text-gray-400 bg-transparent rounded-lg text-sm w-8 h-8 inline-flex justify-center items-center">
-                                            <i class="ph ph-x text-xl"></i>
-                                        </button>
-                                    </div>
-                                    <div class="p-4 md:p-5">
-                                        {
-                                            if ai_count == 0 {
-                                                html! { <p class="settings-row-desc">{ i18n.t("ai_settings.no_active_jobs") }</p> }
-                                            } else {
-                                                html! { <ul class="max-h-[60vh] overflow-y-auto" style="list-style:none;margin:0;padding:0;">{ job_rows }</ul> }
-                                            }
-                                        }
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
+                        <Modal
+                            title={i18n.t("ai_settings.queue")}
+                            icon={Some(AttrValue::Static("ph-list-checks"))}
+                            on_close={{
+                                let queue_open = queue_open.clone();
+                                Callback::from(move |_: ()| queue_open.set(false))
+                            }}
+                        >
+                            {
+                                if ai_count == 0 {
+                                    html! { <div class="pm-list-empty">{ i18n.t("ai_settings.no_active_jobs") }</div> }
+                                } else {
+                                    html! { <ul style="list-style:none;margin:0;padding:0;">{ job_rows }</ul> }
+                                }
+                            }
+                        </Modal>
                     }
                 } else { html! {} }
             }

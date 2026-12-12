@@ -10,14 +10,15 @@ use crate::requests::pod_req::PodcastExtra;
 use crate::requests::pod_req::{
     call_remove_podcasts, call_toggle_podcast_favorite, PodcastResponseExtra, RemovePodcastValues,
 };
-use crate::requests::setting_reqs::call_add_custom_feed;
-use i18nrs::yew::use_translation;
+use crate::requests::setting_reqs::{call_add_custom_feed, call_get_podcast_count_display};
+use crate::components::i18n::use_translation;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
+use crate::components::modal::{ConfirmModal, Modal};
 use yew::{function_component, html, Html};
 use yew_router::history::BrowserHistory;
 use yewdux::prelude::*;
@@ -66,7 +67,7 @@ impl Reducer<PodcastFeedState> for AppStateMsg {
 fn render_layout_toggle(
     dispatch: Dispatch<UserPreferencesState>,
     current_layout: Option<PodcastLayout>,
-    i18n: &i18nrs::I18n,
+    i18n: &crate::components::i18n::I18n,
 ) -> Html {
     let onclick = dispatch.reduce_mut_callback(|state| {
         state.podcast_layout = match state.podcast_layout {
@@ -102,9 +103,12 @@ fn render_podcasts(
     desc_state: Rc<ExpandedDescriptions>,
     desc_dispatch: Dispatch<ExpandedDescriptions>,
     toggle_delete: Callback<(i32, std::string::String)>,
-    i18n: &i18nrs::I18n,
+    i18n: &crate::components::i18n::I18n,
     on_toggle_favorite: Callback<(i32, bool)>,
+    show_unplayed: bool,
 ) -> Html {
+    let count_label = if show_unplayed { i18n.t("podcasts.unplayed_count") } else { i18n.t("podcasts.episode_count") };
+    let count_title = if show_unplayed { i18n.t("podcasts.unplayed_episodes") } else { i18n.t("podcasts.total_episodes") };
     // Add a debug log at the start of render function
     web_sys::console::log_1(&format!("Rendering {} podcasts", podcasts.len()).into());
 
@@ -190,7 +194,7 @@ fn render_podcasts(
                         html! {
                             <div key={podcast_key} class="ep-row">
                                 <div class="ep-art-wrap" onclick={on_title_click.clone()}>
-                                    <FallbackImage
+                                    <FallbackImage size={Some(192)}
                                         src={podcast_artwork}
                                         alt={format!("{}{}", i18n.t("podcasts.cover_alt_text"), podcast.podcastname.clone())}
                                         class={"ep-art-img"}
@@ -210,7 +214,7 @@ fn render_podcasts(
                                     </div>
                                     <div class="ep-meta">
                                         <i class={if podcast.is_video { "ph ph-television" } else { "ph ph-broadcast" }}></i>
-                                        <span>{ format!("{}{}", &i18n.t("podcasts.episode_count"), &podcast.episodecount.clone().unwrap_or_else(|| 0)) }</span>
+                                        <span>{ format!("{}{}", count_label, podcast.shown_count(show_unplayed)) }</span>
                                     </div>
                                 </div>
                                 <div class="ep-actions">
@@ -259,8 +263,7 @@ fn render_podcasts(
                             podcast.is_youtube,
                         );
 
-                        // Get episode count
-                        let episode_count = podcast.episodecount.unwrap_or(0);
+                        let episode_count = podcast.shown_count(show_unplayed);
 
                         {
                             let is_fav = podcast.is_favorite;
@@ -273,7 +276,7 @@ fn render_podcasts(
                                 onclick={on_click}
                             >
                                 // Episode count badge (top-right); icon switches to TV for video podcasts
-                                <div class="absolute top-1 right-1 z-10 bg-opacity-80 bg-gray-800 text-white rounded-full px-2 py-1 text-xs font-bold">
+                                <div class="absolute top-1 right-1 z-10 bg-opacity-80 bg-gray-800 text-white rounded-full px-2 py-1 text-xs font-bold" title={count_title.clone()}>
                                     <i class={format!("ph {} inline-block mr-1", if podcast.is_video { "ph-television" } else { "ph-broadcast" })}></i>
                                     {episode_count}
                                 </div>
@@ -295,7 +298,7 @@ fn render_podcasts(
                                 </div>
 
                                 <div class="podcast-image-container">
-                                    <FallbackImage
+                                    <FallbackImage size={Some(384)}
                                         src={podcast_artwork}
                                         alt={format!("{}{}", i18n.t("podcasts.cover_alt_text"), podcast.podcastname.clone())}
                                         class={"podcast-image"}
@@ -341,7 +344,33 @@ pub fn podcasts() -> Html {
         MostPlayed,
         LeastPlayed,
     }
-    let sort_direction = use_state(|| Some(SortDirection::AlphaAsc));
+    impl SortDirection {
+        const ALL: [(SortDirection, &'static str); 8] = [
+            (SortDirection::AlphaAsc, "alpha_asc"),
+            (SortDirection::AlphaDesc, "alpha_desc"),
+            (SortDirection::EpisodeCountHigh, "episodes_high"),
+            (SortDirection::EpisodeCountLow, "episodes_low"),
+            (SortDirection::OldestFirst, "oldest"),
+            (SortDirection::NewestFirst, "newest"),
+            (SortDirection::MostPlayed, "most_played"),
+            (SortDirection::LeastPlayed, "least_played"),
+        ];
+        fn from_value(value: &str) -> Option<Self> {
+            Self::ALL.iter().find(|(_, v)| *v == value).map(|(d, _)| d.clone())
+        }
+        fn value(&self) -> &'static str {
+            Self::ALL.iter().find(|(d, _)| d == self).map(|(_, v)| *v).unwrap_or("alpha_asc")
+        }
+    }
+    const SORT_STORAGE_KEY: &str = "podcasts_sort";
+    // The chosen sort survives leaving the page.
+    let sort_direction = use_state(|| {
+        let stored = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item(SORT_STORAGE_KEY).ok().flatten());
+        Some(stored.as_deref().and_then(SortDirection::from_value).unwrap_or(SortDirection::AlphaAsc))
+    });
+    let current_sort = (*sort_direction).as_ref().map_or("alpha_asc", |d| d.value());
 
     // Capture all i18n strings at function start to avoid borrow checker issues
     let i18n_delete_podcast = i18n.t("podcasts.delete_podcast").to_string();
@@ -378,6 +407,28 @@ pub fn podcasts() -> Html {
     let api_key = state.auth_details.as_ref().map(|ud| ud.api_key.clone());
     let user_id = state.user_details.as_ref().map(|ud| ud.UserID.clone());
     let server_name = state.auth_details.as_ref().map(|ud| ud.server_name.clone());
+
+    // Whether the count on each podcast is its unplayed episodes rather than all of them.
+    let show_unplayed = use_state(|| false);
+    {
+        let show_unplayed = show_unplayed.clone();
+        use_effect_with(
+            (api_key.clone(), user_id, server_name.clone()),
+            move |(api_key, user_id, server_name)| {
+                if let (Some(Some(api_key)), Some(user_id), Some(server_name)) =
+                    (api_key.clone(), *user_id, server_name.clone())
+                {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Ok(display) = call_get_podcast_count_display(server_name, api_key, user_id).await {
+                            show_unplayed.set(display == "unplayed");
+                        }
+                    });
+                }
+                || ()
+            },
+        );
+    }
+
     // Fetch podcasts on component mount
     let filter_effect = filter_dispatch.clone();
     {
@@ -401,12 +452,32 @@ pub fn podcasts() -> Html {
                     (api_key.clone(), user_id.clone(), server_name.clone())
                 {
                     let _dispatch = effect_dispatch.clone();
+                    let cache_key = crate::components::page_cache::key("podcasts", &server_name, user_id);
+                    let network_done = std::rc::Rc::new(std::cell::Cell::new(false));
+                    if Dispatch::<PodcastFeedState>::global().get().podcast_feed_return_extra.is_none() {
+                        let cache_key = cache_key.clone();
+                        let network_done = network_done.clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let cached = crate::components::page_cache::stored::<Vec<PodcastExtra>>(&cache_key).await;
+                            if let Some(pods) = cached {
+                                let dispatch = Dispatch::<PodcastFeedState>::global();
+                                if !network_done.get() && dispatch.get().podcast_feed_return_extra.is_none() {
+                                    dispatch.reduce_mut(move |state| {
+                                        state.podcast_feed_return_extra =
+                                            Some(PodcastResponseExtra { pods: Some(pods) });
+                                    });
+                                }
+                            }
+                        });
+                    }
 
                     wasm_bindgen_futures::spawn_local(async move {
                         match pod_req::call_get_podcasts_extra(&server_name, &api_key, &user_id)
                             .await
                         {
                             Ok(fetched_podcasts) => {
+                                network_done.set(true);
+                                crate::components::page_cache::put(&cache_key, &fetched_podcasts);
                                 let fetch_casts = fetched_podcasts.clone();
                                 Dispatch::<PodcastFeedState>::global().reduce_mut(move |state| {
                                     state.podcast_feed_return_extra = Some(PodcastResponseExtra {
@@ -461,21 +532,6 @@ pub fn podcasts() -> Html {
             page_state.set(PageState::Hidden);
         })
     };
-
-    let on_background_click = {
-        let on_close_modal = on_close_modal.clone();
-        Callback::from(move |e: MouseEvent| {
-            let target = e.target().unwrap();
-            let element = target.dyn_into::<web_sys::Element>().unwrap();
-            if element.tag_name() == "DIV" {
-                on_close_modal.emit(e);
-            }
-        })
-    };
-
-    let stop_propagation = Callback::from(|e: MouseEvent| {
-        e.stop_propagation();
-    });
 
     let on_remove_click = {
         let dispatch_remove = dispatch.clone();
@@ -565,38 +621,16 @@ pub fn podcasts() -> Html {
 
     // Define the modal components
     let delete_pod_model = html! {
-        <div id="delete_pod_model" tabindex="-1" aria-hidden="true" class="fixed top-0 right-0 left-0 z-50 flex justify-center items-center w-full h-[calc(100%-1rem)] max-h-full bg-black bg-opacity-25" onclick={on_background_click.clone()}>
-            <div class="modal-container relative p-4 w-full max-w-md max-h-full rounded-lg shadow" onclick={stop_propagation.clone()}>
-                <div class="modal-container relative rounded-lg shadow">
-                    <div class="flex items-center justify-between p-4 md:p-5 border-b rounded-t">
-                        <h3 class="text-xl font-semibold">
-                            {&i18n_delete_podcast}
-                        </h3>
-                        <button onclick={on_close_modal.clone()} class="end-2.5 text-gray-400 bg-transparent hover:bg-gray-200 hover:text-gray-900 rounded-lg text-sm w-8 h-8 ms-auto inline-flex justify-center items-center dark:hover:bg-gray-600 dark:hover:text-white">
-                            <svg class="w-3 h-3" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 14 14">
-                                <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m1 1 6 6m0 0 6 6M7 7l6-6M7 7l-6 6"/>
-                            </svg>
-                            <span class="sr-only">{&i18n.t("podcasts.close_modal")}</span>
-                        </button>
-                    </div>
-                    <div class="p-4 md:p-5">
-                        <form class="space-y-4" action="#">
-                            <div>
-                                <label for="download_schedule" class="block mb-2 text-sm font-medium">{&i18n.t("podcasts.delete_confirmation_text")}</label>
-                                <div class="flex justify-between space-x-4">
-                                    <button onclick={on_remove_click} class="mt-4 download-button font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline">
-                                        {&i18n_yes_delete_podcast}
-                                    </button>
-                                    <button onclick={on_close_modal.clone()} class="mt-4 download-button font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline">
-                                        {&i18n_no_take_me_back}
-                                    </button>
-                                </div>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <ConfirmModal
+            title={i18n_delete_podcast.clone()}
+            message={Some(AttrValue::from(i18n.t("podcasts.delete_confirmation_text")))}
+            confirm_label={i18n_yes_delete_podcast.clone()}
+            cancel_label={Some(AttrValue::from(i18n_no_take_me_back.clone()))}
+            icon={Some(AttrValue::Static("ph-trash"))}
+            danger=true
+            on_confirm={on_remove_click.reform(|_: ()| MouseEvent::new("click").unwrap())}
+            on_close={on_close_modal.reform(|_: ()| MouseEvent::new("click").unwrap())}
+        />
     };
 
     let toggle_delete = {
@@ -828,70 +862,35 @@ pub fn podcasts() -> Html {
 
     // Define the modal components
     let custom_pod_modal = html! {
-        <div id="custom_pod_model" tabindex="-1" aria-hidden="true" class="fixed top-0 right-0 left-0 z-50 flex justify-center items-center w-full h-[calc(100%-1rem)] max-h-full bg-black bg-opacity-25" onclick={on_background_click.clone()}>
-            <div class="modal-container relative p-4 w-full max-w-md max-h-full rounded-lg shadow" onclick={stop_propagation.clone()}>
-                <div class="modal-container relative rounded-lg shadow">
-                    <div class="flex items-center justify-between p-4 md:p-5 border-b rounded-t">
-                        <h3 class="text-xl font-semibold">
-                            {&i18n_add_custom_podcast}
-                        </h3>
-                        <button onclick={on_close_modal.clone()} class="end-2.5 text-gray-400 bg-transparent hover:bg-gray-200 hover:text-gray-900 rounded-lg text-sm w-8 h-8 ms-auto inline-flex justify-center items-center dark:hover:bg-gray-600 dark:hover:text-white">
-                            <svg class="w-3 h-3" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 14 14">
-                                <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m1 1 6 6m0 0 6 6M7 7l6-6M7 7l-6 6"/>
-                            </svg>
-                            <span class="sr-only">{&i18n.t("podcasts.close_modal")}</span>
-                        </button>
-                    </div>
-                    <div class="p-4 md:p-5">
-                        <form class="space-y-4" action="#">
-                            // Podcast Feed Section
-                            <div>
-                                <label for="feed_url" class="block mb-2 text-sm font-medium">{&i18n.t("podcasts.custom_podcast_instructions")}</label>
-                                <div class="justify-between space-x-4">
-                                    <div>
-                                        <input id="feed_url" oninput={update_feed.clone()} class="search-bar-input border text-sm rounded-lg block w-full p-2.5" placeholder={i18n_feed_url_placeholder.clone()} />
-                                    </div>
-                                </div>
-                                <div class="flex justify-between space-x-4">
-                                    <div>
-                                        <input id="username" oninput={update_pod_user.clone()} class="search-bar-input border text-sm rounded-lg block w-full p-2.5 mt-2" placeholder={i18n.t("podcasts.username_optional")} />
-                                    </div>
-                                    <div>
-                                        <input id="password" type="password" oninput={update_pod_pass.clone()} class="search-bar-input border text-sm rounded-lg block w-full p-2.5 mt-2" placeholder={i18n.t("podcasts.password_optional")} />
-                                    </div>
-                                </div>
-                                <div>
-                                    <button onclick={add_custom_feed} class="mt-2 settings-button font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline" disabled={*is_loading}>
-                                    {&i18n_add_feed}
-                                    if *is_loading {
-                                        <span class="ml-2 spinner-border animate-spin inline-block w-4 h-4 border-2 rounded-full"></span>
-                                    }
-                                    </button>
-                                </div>
-                            </div>
-
-                            <hr class="my-4 border-t"/>
-
-                            // YouTube Channel Section
-                            <div>
-                                <label for="youtube_url" class="block mb-2 text-sm font-medium">{&i18n.t("podcasts.youtube_channel_instructions")}</label>
-                                <div>
-                                    <input id="youtube_url" oninput={update_youtube_url.clone()} class="search-bar-input border text-sm rounded-lg block w-full p-2.5" placeholder={i18n.t("podcasts.youtube_channel_url_placeholder")} />
-                                </div>
-                                <div>
-                                    <button onclick={add_youtube_channel} class="mt-2 settings-button font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline" disabled={*is_loading}>
-                                    {&i18n.t("podcasts.add_channel")}
-                                    if *is_loading {
-                                        <span class="ml-2 spinner-border animate-spin inline-block w-4 h-4 border-2 rounded-full"></span>
-                                    }
-                                    </button>
-                                </div>
-                            </div>
-                        </form>
-                    </div>
+        <Modal
+            title={i18n_add_custom_podcast.clone()}
+            icon={Some(AttrValue::Static("ph-plus-circle"))}
+            on_close={on_close_modal.reform(|_: ()| MouseEvent::new("click").unwrap())}
+            dismissible={!*is_loading}
+        >
+            <section class="pm-card pm-stack">
+                <p class="pm-section-head"><i class="ph ph-rss"></i>{"RSS"}</p>
+                <p class="pm-text">{&i18n.t("podcasts.custom_podcast_instructions")}</p>
+                <input id="feed_url" oninput={update_feed.clone()} class="input" placeholder={i18n_feed_url_placeholder.clone()} />
+                <div class="pm-form-grid">
+                    <input id="username" oninput={update_pod_user.clone()} class="input" autocomplete="off" placeholder={i18n.t("podcasts.username_optional")} />
+                    <input id="password" type="password" oninput={update_pod_pass.clone()} class="input" autocomplete="new-password" placeholder={i18n.t("podcasts.password_optional")} />
                 </div>
-            </div>
-        </div>
+                <button onclick={add_custom_feed} class="pm-btn pm-btn--primary pm-self-end" disabled={*is_loading}>
+                    if *is_loading { <span class="pm-spinner"></span> } else { <i class="ph ph-plus"></i> }
+                    {&i18n_add_feed}
+                </button>
+            </section>
+            <section class="pm-card pm-stack">
+                <p class="pm-section-head"><i class="ph ph-youtube-logo"></i>{"YouTube"}</p>
+                <p class="pm-text">{&i18n.t("podcasts.youtube_channel_instructions")}</p>
+                <input id="youtube_url" oninput={update_youtube_url.clone()} class="input" placeholder={i18n.t("podcasts.youtube_channel_url_placeholder")} />
+                <button onclick={add_youtube_channel} class="pm-btn pm-btn--primary pm-self-end" disabled={*is_loading}>
+                    if *is_loading { <span class="pm-spinner"></span> } else { <i class="ph ph-plus"></i> }
+                    {&i18n.t("podcasts.add_channel")}
+                </button>
+            </section>
+        </Modal>
     };
 
     let toggle_custom_modal = {
@@ -912,8 +911,9 @@ pub fn podcasts() -> Html {
             search_term.clone(),
             sort_direction.clone(),
             filter_state.favorites_only,
+            *show_unplayed,
         ),
-        |(podcasts, selected_cat, search, sort_dir, fav_only)| {
+        |(podcasts, selected_cat, search, sort_dir, fav_only, show_unplayed)| {
             // Log for debugging
             web_sys::console::log_1(&"Filtering podcasts...".into());
 
@@ -996,14 +996,17 @@ pub fn podcasts() -> Html {
                             .podcastname
                             .to_lowercase()
                             .cmp(&a.podcastname.to_lowercase()),
-                        SortDirection::EpisodeCountHigh => b.episodecount.cmp(&a.episodecount),
-                        SortDirection::EpisodeCountLow => a.episodecount.cmp(&b.episodecount),
-                        SortDirection::OldestFirst => {
-                            a.oldest_episode_date.cmp(&b.oldest_episode_date)
-                        }
-                        SortDirection::NewestFirst => {
-                            b.oldest_episode_date.cmp(&a.oldest_episode_date)
-                        }
+                        SortDirection::EpisodeCountHigh => b.shown_count(*show_unplayed).cmp(&a.shown_count(*show_unplayed)),
+                        SortDirection::EpisodeCountLow => a.shown_count(*show_unplayed).cmp(&b.shown_count(*show_unplayed)),
+                        // By each podcast's latest episode; podcasts with no episodes go last.
+                        SortDirection::OldestFirst => match (&a.newest_episode_date, &b.newest_episode_date) {
+                            (Some(x), Some(y)) => x.cmp(y),
+                            (x, y) => x.is_none().cmp(&y.is_none()),
+                        },
+                        SortDirection::NewestFirst => match (&a.newest_episode_date, &b.newest_episode_date) {
+                            (Some(x), Some(y)) => y.cmp(x),
+                            (x, y) => x.is_none().cmp(&y.is_none()),
+                        },
                         SortDirection::MostPlayed => b.play_count.cmp(&a.play_count),
                         SortDirection::LeastPlayed => a.play_count.cmp(&b.play_count),
                     });
@@ -1084,28 +1087,21 @@ pub fn podcasts() -> Html {
                                             Callback::from(move |e: Event| {
                                                 let target = e.target_dyn_into::<web_sys::HtmlSelectElement>().unwrap();
                                                 let value = target.value();
-                                                match value.as_str() {
-                                                    "alpha_asc" => sort_direction.set(Some(SortDirection::AlphaAsc)),
-                                                    "alpha_desc" => sort_direction.set(Some(SortDirection::AlphaDesc)),
-                                                    "episodes_high" => sort_direction.set(Some(SortDirection::EpisodeCountHigh)),
-                                                    "episodes_low" => sort_direction.set(Some(SortDirection::EpisodeCountLow)),
-                                                    "oldest" => sort_direction.set(Some(SortDirection::OldestFirst)),
-                                                    "newest" => sort_direction.set(Some(SortDirection::NewestFirst)),
-                                                    "most_played" => sort_direction.set(Some(SortDirection::MostPlayed)),
-                                                    "least_played" => sort_direction.set(Some(SortDirection::LeastPlayed)),
-                                                    _ => sort_direction.set(None),
+                                                if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                                                    let _ = storage.set_item(SORT_STORAGE_KEY, &value);
                                                 }
+                                                sort_direction.set(SortDirection::from_value(&value));
                                             })
                                         }
                                     >
-                                        <option value="alpha_asc" selected=true>{&i18n.t("podcasts.sort_a_to_z_up")}</option>
-                                        <option value="alpha_desc">{&i18n.t("podcasts.sort_z_to_a_down")}</option>
-                                        <option value="episodes_high">{&i18n.t("podcasts.sort_most_episodes")}</option>
-                                        <option value="episodes_low">{&i18n.t("podcasts.sort_least_episodes")}</option>
-                                        <option value="oldest">{&i18n.t("podcasts.sort_oldest_first")}</option>
-                                        <option value="newest">{&i18n.t("podcasts.sort_newest_first")}</option>
-                                        <option value="most_played">{&i18n.t("podcasts.sort_most_played")}</option>
-                                        <option value="least_played">{&i18n.t("podcasts.sort_least_played")}</option>
+                                        <option value="alpha_asc" selected={current_sort == "alpha_asc"}>{&i18n.t("podcasts.sort_a_to_z_up")}</option>
+                                        <option value="alpha_desc" selected={current_sort == "alpha_desc"}>{&i18n.t("podcasts.sort_z_to_a_down")}</option>
+                                        <option value="episodes_high" selected={current_sort == "episodes_high"}>{&i18n.t("podcasts.sort_most_episodes")}</option>
+                                        <option value="episodes_low" selected={current_sort == "episodes_low"}>{&i18n.t("podcasts.sort_least_episodes")}</option>
+                                        <option value="oldest" selected={current_sort == "oldest"}>{&i18n.t("podcasts.sort_oldest_first")}</option>
+                                        <option value="newest" selected={current_sort == "newest"}>{&i18n.t("podcasts.sort_newest_first")}</option>
+                                        <option value="most_played" selected={current_sort == "most_played"}>{&i18n.t("podcasts.sort_most_played")}</option>
+                                        <option value="least_played" selected={current_sort == "least_played"}>{&i18n.t("podcasts.sort_least_played")}</option>
                                     </select>
                                     <i class="ph ph-caret-down pfb-sort-arrow"></i>
                                 </div>
@@ -1175,6 +1171,7 @@ pub fn podcasts() -> Html {
                                 toggle_delete.clone(),
                                 &i18n,
                                 on_toggle_favorite.clone(),
+                                *show_unplayed,
                             )
                         }
 

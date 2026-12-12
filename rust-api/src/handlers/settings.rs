@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::AppError,
-    handlers::{extract_api_key, validate_api_key, check_user_access},
+    handlers::{extract_api_key, require_valid_api_key, check_user_access},
     models::{AvailableLanguage, LanguageUpdateRequest, UserLanguageResponse, AvailableLanguagesResponse},
+    services::sync::engine::{self, RunMode},
+    services::sync::targets::gpodder::GpodderTarget,
     AppState,
 };
 use tracing::{debug, error, info, warn};
+use crate::database::dialect::dialect_match;
 
 // Request struct for set_theme
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -45,7 +48,7 @@ pub async fn set_theme(
     Json(request): Json<SetThemeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only set their own theme
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -79,7 +82,7 @@ pub async fn set_playback_speed_user(
     Json(request): Json<SetPlaybackSpeedUser>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only set their own playback speed
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -120,7 +123,7 @@ pub async fn set_default_volume_user(
     Json(request): Json<SetDefaultVolumeUser>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only set their own default volume
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -162,7 +165,7 @@ pub async fn set_auto_download_delete_days_user(
     Json(request): Json<SetAutoDownloadDeleteDaysUser>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own settings
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -214,7 +217,7 @@ pub async fn get_user_info(
     headers: HeaderMap,
 ) -> Result<Json<Vec<UserInfo>>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -247,7 +250,7 @@ pub async fn get_my_user_info(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only get their own info
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -292,7 +295,7 @@ pub async fn add_user(
     Json(user_values): Json<AddUserRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -376,7 +379,7 @@ pub async fn set_fullname(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let new_name = params.get("new_name")
         .ok_or_else(|| AppError::bad_request("Missing new_name parameter"))?;
@@ -420,7 +423,7 @@ pub async fn set_password(
     Json(request): Json<PasswordUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - admins can edit other users, users can edit themselves
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -453,7 +456,7 @@ pub async fn delete_user(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -461,6 +464,13 @@ pub async fn delete_user(
     
     if !is_admin {
         return Err(AppError::forbidden("Admin access required"));
+    }
+
+    if user_id == 1 {
+        return Err(AppError::forbidden("The background tasks user cannot be deleted"));
+    }
+    if state.db_pool.final_admin(user_id).await? {
+        return Err(AppError::forbidden("Cannot delete the last admin"));
     }
 
     state.db_pool.delete_user(user_id).await?;
@@ -493,7 +503,7 @@ pub async fn set_email(
     Json(request): Json<SetEmailRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - admins can edit other users, users can edit themselves
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -533,7 +543,7 @@ pub async fn set_username(
     Json(request): Json<SetUsernameRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - admins can edit other users, users can edit themselves
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -573,7 +583,7 @@ pub async fn set_isadmin(
     Json(request): Json<SetIsAdminRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -581,6 +591,10 @@ pub async fn set_isadmin(
     
     if !is_admin {
         return Err(AppError::forbidden("Admin access required"));
+    }
+
+    if !request.isadmin && state.db_pool.final_admin(request.user_id).await? {
+        return Err(AppError::forbidden("Cannot remove admin rights from the last admin"));
     }
 
     state.db_pool.set_isadmin(request.user_id, request.isadmin).await?;
@@ -606,7 +620,7 @@ pub async fn final_admin(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -618,37 +632,6 @@ pub async fn final_admin(
 
     let is_final_admin = state.db_pool.final_admin(user_id).await?;
     Ok(Json(serde_json::json!({ "final_admin": is_final_admin })))
-}
-
-// Enable/disable guest - matches Python api_enable_disable_guest function exactly (admin only)
-#[utoipa::path(
-    post,
-    path = "/enable_disable_guest",
-    tag = "settings",
-    summary = "Enable disable guest",
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn enable_disable_guest(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Check if user is admin (matches Python check_if_admin dependency)
-    let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_admin = state.db_pool.user_admin_check(requesting_user_id).await?;
-    
-    if !is_admin {
-        return Err(AppError::forbidden("Admin access required"));
-    }
-
-    state.db_pool.enable_disable_guest().await?;
-    Ok(Json(serde_json::json!({ "success": true })))
 }
 
 // Enable/disable downloads - matches Python api_enable_disable_downloads function exactly (admin only)
@@ -668,7 +651,7 @@ pub async fn enable_disable_downloads(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -699,7 +682,7 @@ pub async fn enable_disable_self_service(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -711,29 +694,6 @@ pub async fn enable_disable_self_service(
 
     state.db_pool.enable_disable_self_service().await?;
     Ok(Json(serde_json::json!({ "success": true })))
-}
-
-// Get guest status - matches Python api_guest_status function exactly
-#[utoipa::path(
-    get,
-    path = "/guest_status",
-    tag = "settings",
-    summary = "Guest status",
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = bool),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn guest_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<bool>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    let result = state.db_pool.guest_status().await?;
-    Ok(Json(result))
 }
 
 // Get RSS feed status - matches Python get_rss_feed_status function exactly
@@ -753,7 +713,7 @@ pub async fn rss_feed_status(
     headers: HeaderMap,
 ) -> Result<Json<bool>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let result = state.db_pool.get_rss_feed_status(user_id).await?;
@@ -777,7 +737,7 @@ pub async fn toggle_rss_feeds(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let new_status = state.db_pool.toggle_rss_feeds(user_id).await?;
@@ -801,9 +761,9 @@ pub async fn download_status(
     headers: HeaderMap,
 ) -> Result<Json<bool>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
-    let result = state.db_pool.download_status().await?;
+    let result = state.downloads_enabled().await?;
     Ok(Json(result))
 }
 
@@ -859,7 +819,7 @@ pub async fn get_download_metadata_settings(
     headers: HeaderMap,
 ) -> Result<Json<DownloadMetadataSettings>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let settings = state.db_pool.get_download_settings().await?;
     Ok(Json(settings.into()))
@@ -884,7 +844,7 @@ pub async fn set_download_metadata_settings(
     Json(payload): Json<DownloadMetadataSettings>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_admin = state.db_pool.user_admin_check(requesting_user_id).await?;
@@ -913,7 +873,7 @@ pub async fn self_service_status(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let result = state.db_pool.self_service_status().await?;
     Ok(Json(serde_json::json!({
@@ -931,12 +891,15 @@ pub struct SaveEmailSettingsRequest {
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct EmailSettings {
     pub server_name: String,
+    // Clients send the port as a string and the flag as a bool; document the wire format.
     #[serde(deserialize_with = "deserialize_string_to_i32")]
+    #[schema(value_type = String, example = "587")]
     pub server_port: i32,
     pub from_email: String,
     pub send_mode: String,
     pub encryption: String,
     #[serde(deserialize_with = "deserialize_bool_to_i32")]
+    #[schema(value_type = bool)]
     pub auth_required: i32,
     pub email_username: String,
     pub email_password: String,
@@ -981,7 +944,7 @@ pub async fn save_email_settings(
     Json(request): Json<SaveEmailSettingsRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -991,7 +954,14 @@ pub async fn save_email_settings(
         return Err(AppError::forbidden("Admin access required"));
     }
 
-    state.db_pool.save_email_settings(&request.email_settings).await?;
+    // The settings page never receives the stored password, so a blank one means "keep it".
+    let mut settings = request.email_settings;
+    if settings.email_password.is_empty() && settings.auth_required != 0 {
+        if let Some(current) = state.db_pool.get_email_settings().await? {
+            settings.email_password = current.password;
+        }
+    }
+    state.db_pool.save_email_settings(&settings).await?;
     Ok(Json(serde_json::json!({ "detail": "Email settings saved." })))
 }
 
@@ -1035,7 +1005,7 @@ pub async fn get_email_settings(
     headers: HeaderMap,
 ) -> Result<Json<EmailSettingsResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1047,7 +1017,10 @@ pub async fn get_email_settings(
 
     let settings = state.db_pool.get_email_settings().await?;
     match settings {
-        Some(settings) => Ok(Json(settings)),
+        Some(mut settings) => {
+            settings.password = String::new();
+            Ok(Json(settings))
+        }
         None => Err(AppError::not_found("Email settings not found")),
     }
 }
@@ -1085,7 +1058,7 @@ pub async fn send_test_email(
     Json(request): Json<SendTestEmailRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1104,7 +1077,8 @@ async fn read_logo_as_base64() -> Result<String, AppError> {
     use std::path::Path;
     use tokio::fs;
     
-    let logo_path = Path::new("/var/www/html/static/assets/favicon.png");
+    let logo_file = crate::paths::logo_file();
+    let logo_path = Path::new(&logo_file);
     
     if !logo_path.exists() {
         return Err(AppError::internal("Logo file not found"));
@@ -1377,8 +1351,8 @@ pub async fn send_email(
     headers: HeaderMap,
     Json(request): Json<SendEmailRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    // Arbitrary recipient/subject/body through the server's SMTP account: admin only.
+    crate::handlers::require_admin(&state, &headers).await?;
 
     // Get email settings from database
     let email_settings = state.db_pool.get_email_settings().await?;
@@ -1568,7 +1542,7 @@ pub async fn get_api_info(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization (elevated access or own user)
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1612,7 +1586,7 @@ pub async fn create_api_key(
     Json(request): Json<CreateApiKeyRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1623,6 +1597,13 @@ pub async fn create_api_key(
     }
 
     if request.rssonly {
+        if let Some(ids) = &request.podcast_ids {
+            for &podcast_id in ids {
+                if !state.db_pool.verify_podcast_belongs_to_user(podcast_id, request.user_id).await? {
+                    return Err(AppError::not_found("Podcast not found"));
+                }
+            }
+        }
         let new_key = state.db_pool.create_rss_key(request.user_id, request.podcast_ids).await?;
         Ok(Json(serde_json::json!({ "rss_key": new_key })))
     } else {
@@ -1656,7 +1637,7 @@ pub async fn delete_api_key(
     Json(request): Json<DeleteApiKeyRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Parse api_id from string (user_id not used for authorization)
     let api_id: i32 = request.api_id.parse()
@@ -1736,7 +1717,7 @@ pub async fn backup_user(
     Json(request): Json<BackupUserRequest>,
 ) -> Result<String, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1766,7 +1747,9 @@ pub struct BackupServerRequest {
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Backup file download", content_type = "application/octet-stream"),
+        (status = 400, description = "Incorrect database password"),
         (status = 401, description = "Invalid or missing API key"),
+        (status = 500, description = "Database dump failed"),
     ),
 )]
 pub async fn backup_server(
@@ -1775,7 +1758,7 @@ pub async fn backup_server(
     Json(request): Json<BackupServerRequest>,
 ) -> Result<axum::response::Response, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin (matches Python check_if_admin dependency)
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1787,25 +1770,43 @@ pub async fn backup_server(
 
     // For large databases, we'll implement streaming export instead of subprocess
     // This avoids loading the entire database into memory at once
-    match backup_server_streaming(&state, &request.database_pass).await {
-        Ok(response) => Ok(response),
-        Err(e) => Err(AppError::internal(&format!("Backup failed: {}", e))),
-    }
+    backup_server_streaming(&state, &request.database_pass).await
 }
 
 // Use actual pg_dump/mysqldump for reliable backups
 async fn backup_server_streaming(
     state: &AppState,
     database_pass: &str,
-) -> Result<axum::response::Response, String> {
+) -> Result<axum::response::Response, AppError> {
     use axum::response::Response;
     use axum::body::Body;
+    use futures::StreamExt;
+    use tokio::io::AsyncReadExt;
     use tokio::process::Command;
     use tokio_util::io::ReaderStream;
 
+    if let crate::database::DatabasePool::Sqlite(_) = &state.db_pool {
+        // Dump to a temp file, then stream it; the file is unlinked once open.
+        let path = std::env::temp_dir().join(format!("pinepods-backup-{}.sql", uuid::Uuid::new_v4()));
+        let result = state.db_pool.sqlite_backup_to(&path).await
+            .expect("SQLite pool")
+            .map_err(|e| e.to_string());
+        let file = match result {
+            Ok(()) => tokio::fs::File::open(&path).await.map_err(|e| format!("Failed to open backup: {}", e)),
+            Err(e) => Err(e),
+        };
+        let _ = tokio::fs::remove_file(&path).await;
+        return Response::builder()
+            .status(200)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("content-disposition", "attachment; filename=\"pinepods_backup.sql\"")
+            .body(Body::from_stream(ReaderStream::new(file.map_err(|e| AppError::internal(format!("Backup failed: {}", e)))?)))
+            .map_err(|e| AppError::internal(format!("Failed to build response: {}", e)));
+    }
+
     // Get database connection info from config
-    let mut cmd = match &state.db_pool {
-        crate::database::DatabasePool::Postgres(_) => {
+    let mut cmd = dialect_match!(&state.db_pool, {
+        pg(_) => {
             // Extract connection details from DATABASE_URL or config
             let host = std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".to_string());
             let port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".to_string());
@@ -1832,16 +1833,15 @@ async fn backup_server_streaming(
             cmd.env("PGPASSWORD", database_pass);
             
             cmd
-        }
-        crate::database::DatabasePool::MySQL(_) => {
+        },
+        mysql(_) => {
             let host = std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".to_string());
             let port = std::env::var("DB_PORT").unwrap_or_else(|_| "3306".to_string());
             let database = std::env::var("DB_NAME").unwrap_or_else(|_| "pinepods".to_string());
             let username = std::env::var("DB_USER").unwrap_or_else(|_| "root".to_string());
             
             let mut cmd = Command::new("mysqldump");
-            cmd.arg("--host").arg(&host)
-               .arg("--port").arg(&port)
+            cmd.args(crate::database::mysql_cli_target(&host, &port))
                .arg("--user").arg(&username)
                .arg(format!("--password={}", database_pass))
                .arg("--skip-ssl")
@@ -1857,59 +1857,86 @@ async fn backup_server_streaming(
                .arg(&database);
             
             cmd
-        }
-    };
+        },
+    });
 
     let mut child = cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to start backup process: {}", e))?;
+        .map_err(|e| AppError::internal(format!("Failed to start backup process: {}", e)))?;
 
-    let stdout = child.stdout.take()
-        .ok_or("Failed to get stdout from backup process")?;
-    
-    let stderr = child.stderr.take()
-        .ok_or("Failed to get stderr from backup process")?;
+    let mut stdout = child.stdout.take()
+        .ok_or_else(|| AppError::internal("Failed to get stdout from backup process"))?;
+    let mut stderr = child.stderr.take()
+        .ok_or_else(|| AppError::internal("Failed to get stderr from backup process"))?;
 
-    let stream = ReaderStream::new(stdout);
-    let body = Body::from_stream(stream);
+    // Drain stderr concurrently so a chatty dump (pg_dump --verbose) can't block on a full pipe.
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
 
-    // Spawn a task to wait for the process and handle errors
+    // Hold the response until the dump produces output: a bad password or unreachable
+    // database exits before writing anything, and must surface as an error, not an empty file.
+    let mut first = vec![0u8; 64 * 1024];
+    let n = stdout.read(&mut first).await
+        .map_err(|e| AppError::internal(format!("Failed to read backup output: {}", e)))?;
+
+    if n == 0 {
+        let status = child.wait().await
+            .map_err(|e| AppError::internal(format!("Failed to wait for backup process: {}", e)))?;
+        let stderr_output = stderr_task.await.unwrap_or_default();
+        return Err(backup_failure_error(status.success(), &stderr_output));
+    }
+    first.truncate(n);
+
+    let first_chunk = futures::stream::once(async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(first)) });
+    let body = Body::from_stream(first_chunk.chain(ReaderStream::new(stdout)));
+
     tokio::spawn(async move {
-        // Read stderr to capture error messages
-        let stderr_reader = tokio::io::BufReader::new(stderr);
-        let mut stderr_output = String::new();
-        use tokio::io::AsyncBufReadExt;
-        
-        // Read stderr line by line
-        let mut lines = stderr_reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
-        }
-        
-        match child.wait().await {
-            Ok(status) if status.success() => {
-                info!("Backup process completed successfully");
-            }
-            Ok(status) => {
-                warn!("Backup process failed with status: {}", status);
-                if !stderr_output.is_empty() {
-                    info!("Mysqldump stderr output: {}", stderr_output);
-                }
-            }
-            Err(e) => {
-                warn!("Failed to wait for backup process: {}", e);
-            }
+        let status = child.wait().await;
+        let stderr_output = stderr_task.await.unwrap_or_default();
+        match status {
+            Ok(status) if status.success() => info!("Backup process completed successfully"),
+            Ok(status) => warn!("Backup process failed with status {}: {}", status, last_error_line(&stderr_output)),
+            Err(e) => warn!("Failed to wait for backup process: {}", e),
         }
     });
 
-    Ok(Response::builder()
+    Response::builder()
         .status(200)
         .header("content-type", "text/plain; charset=utf-8")
         .header("content-disposition", "attachment; filename=\"pinepods_backup.sql\"")
         .body(body)
-        .map_err(|e| format!("Failed to build response: {}", e))?)
+        .map_err(|e| AppError::internal(format!("Failed to build response: {}", e)))
+}
+
+/// Last meaningful stderr line from pg_dump/mysqldump (verbose progress lines are noise).
+fn last_error_line(stderr: &str) -> &str {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.iter().rev()
+        .find(|l| l.to_lowercase().contains("error"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("")
+}
+
+/// Map a dump that produced no output to a user-facing error.
+fn backup_failure_error(exited_ok: bool, stderr: &str) -> AppError {
+    let lower = stderr.to_lowercase();
+    if lower.contains("password authentication failed")
+        || lower.contains("access denied")
+        || lower.contains("no password supplied")
+    {
+        return AppError::bad_request("Incorrect database password");
+    }
+    let detail = last_error_line(stderr);
+    if exited_ok || detail.is_empty() {
+        AppError::internal("Backup failed: the database dump produced no output")
+    } else {
+        AppError::internal(format!("Backup failed: {}", detail))
+    }
 }
 
 /// RAII guard for the global "restore in progress" flag. Resets the flag on drop so a
@@ -1951,7 +1978,7 @@ pub async fn restore_server(
     mut multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -1968,7 +1995,8 @@ pub async fn restore_server(
     // Stream the uploaded file to a temp file on the backups volume so memory usage
     // stays bounded for large dumps (a real instance backup can be hundreds of MB).
     // A ".tmp" extension keeps it out of list_backup_files (which only lists ".sql").
-    let backup_dir = std::path::Path::new("/opt/pinepods/backups");
+    let backup_dir = crate::paths::backups_dir();
+    let backup_dir = std::path::Path::new(&backup_dir);
     tokio::fs::create_dir_all(backup_dir).await
         .map_err(|e| AppError::internal(&format!("Failed to create backup directory: {}", e)))?;
     let tmp_path = backup_dir.join(format!(".restore_upload_{}.tmp", uuid::Uuid::new_v4()));
@@ -2018,18 +2046,23 @@ pub async fn restore_server(
     // upload itself can take a while; the restore then runs against the streamed file).
     // The guard is moved into the task and released (via Drop) when it finishes.
     let db_pool = state.db_pool.clone();
+    let merged = state.merged_episodes.clone();
     let task_id = state.task_spawner.spawn_progress_task(
         "restore_server".to_string(),
         user_id,
         move |reporter| {
             let db_pool = db_pool.clone();
             let tmp_path = tmp_path.clone();
-            let _restore_guard = restore_guard;
+            let merged = merged.clone();
             async move {
+                // Must live inside the future: it's only captured if used here, and it has
+                // to stay held until the restore ends.
+                let _restore_guard = restore_guard;
                 reporter.update_progress(10.0, Some("Starting restore...".to_string())).await?;
                 reporter.update_progress(50.0, Some("Restoring database...".to_string())).await?;
 
                 let result = db_pool.restore_server_data_from_path(&tmp_path).await;
+                merged.reset();
 
                 // Always clean up the temp upload, success or failure.
                 if let Err(e) = tokio::fs::remove_file(&tmp_path).await {
@@ -2088,7 +2121,7 @@ pub async fn generate_mfa_secret(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2131,7 +2164,7 @@ pub async fn verify_temp_mfa(
     Json(request): Json<VerifyTempMfaRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2164,7 +2197,7 @@ pub async fn check_mfa_enabled(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check for elevated access (admin/web key)
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2205,7 +2238,7 @@ pub async fn save_mfa_secret(
     Json(request): Json<SaveMfaSecretRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2236,7 +2269,7 @@ pub async fn delete_mfa(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let success = state.db_pool.delete_mfa_secret(user_id).await?;
@@ -2269,7 +2302,7 @@ pub async fn initiate_nextcloud_login(
     Json(request): Json<InitiateNextcloudLoginRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
@@ -2311,7 +2344,7 @@ pub async fn add_nextcloud_server(
     Json(request): Json<AddNextcloudServerRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
@@ -2320,8 +2353,7 @@ pub async fn add_nextcloud_server(
         return Err(AppError::forbidden("You are not authorized to access these user details"));
     }
 
-    // Reset gPodder settings to default like Python version
-    state.db_pool.remove_podcast_sync(request.user_id).await?;
+    // The current setup stays until the login completes; saving the Nextcloud target replaces it.
 
     // Create a task for the Nextcloud authentication polling  
     let task_id = state.task_manager.create_task("nextcloud_auth".to_string(), request.user_id).await?;
@@ -2347,7 +2379,7 @@ async fn poll_for_auth_completion_background(state: AppState, request: AddNextcl
 
     match poll_for_auth_completion(&request.poll_endpoint, &request.token, &state.task_manager, &task_id).await {
         Ok(credentials) => {
-            info!("Nextcloud authentication successful: {:?}", credentials);
+            debug!("Nextcloud authentication completed for user {}", request.user_id);
             
             // Update task progress
             if let Err(e) = state.task_manager.update_task_progress(&task_id, 90.0, Some("Authentication successful, saving credentials...".to_string())).await {
@@ -2368,6 +2400,8 @@ async fn poll_for_auth_completion_background(state: AppState, request: AddNextcl
                             Some("Nextcloud authentication completed successfully".to_string())).await {
                             error!("Failed to complete task: {}", e);
                         }
+                        // First sync with the new server; a failure is recorded on the target.
+                        let _ = engine::run_for_user(&state.db_pool, &state.task_spawner, request.user_id, RunMode::Full).await;
                     }
                     Err(e) => {
                         error!("Failed to add Nextcloud settings: {}", e);
@@ -2428,7 +2462,6 @@ async fn poll_for_auth_completion(
                 match response.status().as_u16() {
                     200 => {
                         let credentials = response.json::<serde_json::Value>().await?;
-                        info!("Authentication successful: {:?}", credentials);
                         return Ok(credentials);
                     }
                     404 => {
@@ -2478,29 +2511,16 @@ pub async fn verify_gpodder_auth(
     Json(request): Json<VerifyGpodderAuthRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
-    // Direct HTTP call to match Python implementation exactly
-    let client = reqwest::Client::new();
-    let auth_url = format!("{}/api/2/auth/{}/login.json", 
-                          request.gpodder_url.trim_end_matches('/'), 
-                          request.gpodder_username);
-    
-    match client
-        .post(&auth_url)
-        .basic_auth(&request.gpodder_username, Some(&request.gpodder_password))
-        .send()
-        .await
-    {
-        Ok(response) => {
-            if response.status().is_success() {
-                Ok(Json(serde_json::json!({"status": "success", "message": "Logged in!"})))
-            } else {
-                Err(AppError::unauthorized("Authentication failed"))
-            }
-        }
-        Err(_) => {
-            Err(AppError::internal("Internal Server Error"))
+    // The same login the sync engine does.
+    match GpodderTarget::verify(&request.gpodder_url, &request.gpodder_username, &request.gpodder_password).await {
+        Ok(()) => Ok(Json(serde_json::json!({"status": "success", "message": "Logged in!"}))),
+        Err(AppError::Auth(_)) => Err(AppError::unauthorized("Authentication failed")),
+        Err(AppError::BadRequest(m)) => Err(AppError::bad_request(m)),
+        Err(e) => {
+            warn!("Checking gpodder server credentials failed: {}", e);
+            Err(AppError::internal("Couldn't reach the gpodder server"))
         }
     }
 }
@@ -2532,12 +2552,17 @@ pub async fn add_gpodder_server(
     Json(request): Json<AddGpodderServerRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let success = state.db_pool.add_gpodder_server(user_id, &request.gpodder_url, &request.gpodder_username, &request.gpodder_password).await?;
     
     if success {
+        // First sync in the background; a failure is recorded on the target.
+        let (db, tasks) = (state.db_pool.clone(), state.task_spawner.clone());
+        tokio::spawn(async move {
+            let _ = engine::run_for_user(&db, &tasks, user_id, RunMode::Full).await;
+        });
         Ok(Json(serde_json::json!({ "status": "success" })))
     } else {
         Err(AppError::internal("Failed to add gPodder server"))
@@ -2563,7 +2588,7 @@ pub async fn get_gpodder_settings(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2599,7 +2624,7 @@ pub async fn check_gpodder_settings(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or own user
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2638,7 +2663,7 @@ pub async fn remove_podcast_sync(
     Json(request): Json<RemoveSyncRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if the user has permission to modify this user's data
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2760,7 +2785,7 @@ pub async fn add_custom_podcast(
     Json(request): Json<CustomPodcastRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only add podcasts for themselves
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2770,62 +2795,36 @@ pub async fn add_custom_podcast(
         return Err(AppError::forbidden("You can only add podcasts for yourself!"));
     }
 
-    // Check if this is a YouTube channel request
-    if request.youtube_channel.unwrap_or(false) {
-        // Extract channel ID from YouTube URL
-        let channel_id = extract_youtube_channel_id(&request.feed_url)?;
-
-        // Check if channel already exists
-        let existing_id = state.db_pool.check_existing_channel_subscription(
+    // YouTube channels go through the channel path whether or not the client said so, since
+    // a channel page isn't a feed.
+    let channel = crate::handlers::youtube::parse_channel_ref(&request.feed_url);
+    if channel.is_some() || request.youtube_channel.unwrap_or(false) {
+        crate::services::demo::ensure_allowed(&state)?;
+        let channel = channel.ok_or_else(|| AppError::bad_request(
+            "Not a YouTube channel. Use a link like https://www.youtube.com/@name or https://www.youtube.com/channel/UC…",
+        ))?;
+        let channel_id = crate::handlers::youtube::resolve_channel_id(channel).await?;
+        let (podcast_id, _) = crate::handlers::youtube::subscribe_channel(
+            &state,
+            request.user_id,
             &channel_id,
-            request.user_id,
-        ).await?;
-
-        if let Some(podcast_id) = existing_id {
-            // Channel already subscribed, return existing podcast details
-            let podcast_details = state.db_pool.get_podcast_details(request.user_id, podcast_id).await?;
-            return Ok(Json(serde_json::json!({ "data": podcast_details })));
-        }
-
-        // Get channel info using yt-dlp (bypasses Google API limits)
-        let channel_info = crate::handlers::youtube::get_youtube_channel_info(&channel_id).await?;
-
-        let feed_cutoff = request.feed_cutoff.unwrap_or(30);
-
-        // Add YouTube channel to database
-        let podcast_id = state.db_pool.add_youtube_channel(
-            &channel_info,
-            request.user_id,
-            feed_cutoff,
-        ).await?;
-
-        // Spawn background task to process YouTube videos
-        let state_clone = state.clone();
-        let channel_id_clone = channel_id.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::handlers::youtube::process_youtube_channel(
-                podcast_id,
-                &channel_id_clone,
-                feed_cutoff,
-                &state_clone
-            ).await {
-                warn!("Error processing YouTube channel {}: {}", channel_id_clone, e);
-            }
-        });
-
-        // Get complete podcast details for response
+            request.feed_cutoff.unwrap_or(30),
+        )
+        .await?;
         let podcast_details = state.db_pool.get_podcast_details(request.user_id, podcast_id).await?;
-
         return Ok(Json(serde_json::json!({ "data": podcast_details })));
     }
 
-    // Regular podcast feed handling
-    // Get podcast values from feed URL
-    let podcast_values = state.db_pool.get_podcast_values(
+    // Regular podcast feed handling. Blank credentials are no credentials, and are stored as such.
+    let (username, password) = match crate::services::http::feed_credentials(request.username.as_deref(), request.password.as_deref()) {
+        Some((user, pass)) => (Some(user), Some(pass)),
+        None => (None, None),
+    };
+    let (podcast_values, feed_body) = state.db_pool.get_podcast_values_with_body(
         &request.feed_url,
         request.user_id,
-        request.username.as_deref(),
-        request.password.as_deref()
+        username,
+        password,
     ).await?;
 
     // Add podcast with 30 episode cutoff (matches Python default)
@@ -2833,8 +2832,10 @@ pub async fn add_custom_podcast(
         &podcast_values,
         request.user_id,
         30,
-        request.username.as_deref(),
-        request.password.as_deref()
+        username,
+        password,
+        Some(&feed_body),
+        crate::services::sync::SyncOrigin::Pinepods,
     ).await?;
 
     // Get complete podcast details for response
@@ -2843,43 +2844,6 @@ pub async fn add_custom_podcast(
     Ok(Json(serde_json::json!({ "data": podcast_details })))
 }
 
-// Helper function to extract YouTube channel ID from various URL formats
-fn extract_youtube_channel_id(url: &str) -> Result<String, AppError> {
-    // Support various YouTube URL formats:
-    // - https://www.youtube.com/channel/UC...
-    // - https://youtube.com/channel/UC...
-    // - https://www.youtube.com/@channelname
-    // - youtube.com/@channelname
-    // - Just the channel ID itself: UC...
-
-    let url_lower = url.to_lowercase();
-
-    // If it's already a channel ID (starts with UC)
-    if url.starts_with("UC") && !url.contains('/') && !url.contains('.') {
-        return Ok(url.to_string());
-    }
-
-    // Extract from /channel/ URLs
-    if url_lower.contains("/channel/") {
-        if let Some(channel_part) = url.split("/channel/").nth(1) {
-            let channel_id = channel_part.split(&['/', '?', '&'][..]).next().unwrap_or("");
-            if !channel_id.is_empty() {
-                return Ok(channel_id.to_string());
-            }
-        }
-    }
-
-    // For @handle URLs, we need to use yt-dlp to resolve the channel ID
-    // This will be handled by get_youtube_channel_info, so we return the URL as-is
-    if url_lower.contains("/@") || url.starts_with('@') {
-        return Ok(url.to_string());
-    }
-
-    Err(AppError::bad_request(&format!(
-        "Invalid YouTube channel URL. Expected format: https://www.youtube.com/channel/UC... or https://www.youtube.com/@channelname or just the channel ID. Got: {}",
-        url
-    )))
-}
 
 // Get notification settings - matches Python notification_settings GET function exactly
 #[utoipa::path(
@@ -2900,7 +2864,7 @@ pub async fn get_notification_settings(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2933,7 +2897,7 @@ pub async fn update_notification_settings(
     Json(request): Json<NotificationSettingsRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2980,7 +2944,7 @@ pub async fn get_notification_preferences(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3021,7 +2985,7 @@ pub async fn update_notification_preferences(
     Json(request): Json<NotificationPreferencesRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3064,7 +3028,7 @@ pub async fn test_notification(
     Json(request): Json<NotificationTestRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3091,6 +3055,45 @@ pub async fn test_notification(
     }
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct OidcDiscoveryRequest {
+    /// Issuer URL or full .well-known/openid-configuration URL
+    pub url: String,
+}
+
+// Fetch a provider's OpenID discovery document so the settings form can fill in its endpoints
+#[utoipa::path(
+    post,
+    path = "/oidc_discovery",
+    tag = "settings",
+    summary = "Discover oidc provider endpoints",
+    request_body = OidcDiscoveryRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::services::oidc::OidcDiscovery),
+        (status = 400, description = "Discovery document could not be fetched or parsed"),
+        (status = 401, description = "Invalid or missing API key"),
+    ),
+)]
+pub async fn discover_oidc_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<OidcDiscoveryRequest>,
+) -> Result<Json<crate::services::oidc::OidcDiscovery>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if !state.db_pool.user_admin_check(user_id).await? {
+        return Err(AppError::forbidden("Admin access required to discover OIDC providers"));
+    }
+
+    crate::services::oidc::discover(&request.url)
+        .await
+        .map(Json)
+        .map_err(|e| AppError::bad_request(&e))
+}
+
 // Add OIDC provider - matches Python add_oidc_provider function exactly  
 #[utoipa::path(
     post,
@@ -3110,7 +3113,7 @@ pub async fn add_oidc_provider(
     Json(request): Json<OidcProviderRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin - OIDC provider management requires admin access
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3164,7 +3167,7 @@ pub async fn update_oidc_provider(
     Json(request): Json<OidcProviderRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin - OIDC provider management requires admin access
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3225,8 +3228,8 @@ pub async fn list_oidc_providers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    // Instance auth configuration (admin settings tab).
+    crate::handlers::require_admin(&state, &headers).await?;
 
     let providers = state.db_pool.list_oidc_providers().await?;
     Ok(Json(serde_json::json!({ "providers": providers })))
@@ -3238,7 +3241,7 @@ pub async fn list_oidc_providers(
     path = "/remove_oidc_provider",
     tag = "settings",
     summary = "Remove oidc provider",
-    request_body = i32,
+    request_body(content = i32, content_type = "application/json"),
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
@@ -3251,7 +3254,7 @@ pub async fn remove_oidc_provider(
     Json(provider_id): Json<i32>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin - OIDC provider management requires admin access
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3295,7 +3298,7 @@ pub async fn get_startpage(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3328,7 +3331,7 @@ pub async fn update_startpage(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3345,304 +3348,6 @@ pub async fn update_startpage(
         "success": true,
         "message": "StartPage updated successfully"
     })))
-}
-
-// Request struct for person subscribe
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PersonSubscribeRequest {
-    pub person_name: String,
-    pub person_img: String,
-    pub podcast_id: i32,
-}
-
-// Request struct for person unsubscribe
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PersonUnsubscribeRequest {
-    pub person_name: String,
-}
-
-// Subscribe to person - matches Python api_subscribe_to_person function exactly
-#[utoipa::path(
-    post,
-    path = "/person/subscribe/{user_id}/{person_id}",
-    tag = "settings",
-    summary = "Subscribe to person",
-    params(("user_id" = i32, Path), ("person_id" = i32, Path)),
-    request_body = PersonSubscribeRequest,
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn subscribe_to_person(
-    State(state): State<AppState>,
-    Path((user_id, person_id)): Path<(i32, i32)>,
-    headers: HeaderMap,
-    Json(request): Json<PersonSubscribeRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Check authorization - web key or user can only subscribe for themselves
-    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-
-    if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only subscribe for yourself!"));
-    }
-
-    let person_db_id = state.db_pool.subscribe_to_person(
-        user_id,
-        person_id,
-        &request.person_name,
-        &request.person_img,
-        request.podcast_id,
-    ).await?;
-
-    // Trigger immediate background task to process person subscription and gather episodes
-    let db_pool = state.db_pool.clone();
-    let person_name = request.person_name.clone();
-    tokio::spawn(async move {
-        match db_pool.process_person_subscription(user_id, person_db_id, person_name.clone()).await {
-            Ok(_) => {
-                tracing::info!("Successfully processed immediate person subscription for {}", person_name);
-            }
-            Err(e) => {
-                tracing::error!("Failed to process immediate person subscription for {}: {}", person_name, e);
-            }
-        }
-    });
-
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "message": "Successfully subscribed to person",
-        "person_id": person_db_id
-    })))
-}
-
-// Unsubscribe from person - matches Python api_unsubscribe_from_person function exactly
-#[utoipa::path(
-    delete,
-    path = "/person/unsubscribe/{user_id}/{person_id}",
-    tag = "settings",
-    summary = "Unsubscribe from person",
-    params(("user_id" = i32, Path), ("person_id" = i32, Path)),
-    request_body = PersonUnsubscribeRequest,
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn unsubscribe_from_person(
-    State(state): State<AppState>,
-    Path((user_id, person_id)): Path<(i32, i32)>,
-    headers: HeaderMap,
-    Json(request): Json<PersonUnsubscribeRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Check authorization - web key or user can only unsubscribe for themselves
-    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-
-    if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only unsubscribe for yourself!"));
-    }
-
-    let success = state.db_pool.unsubscribe_from_person(
-        user_id,
-        person_id,
-        &request.person_name,
-    ).await?;
-
-    if success {
-        Ok(Json(serde_json::json!({
-            "success": true,
-            "message": "Successfully unsubscribed from person"
-        })))
-    } else {
-        Ok(Json(serde_json::json!({
-            "success": false,
-            "message": "Person subscription not found"
-        })))
-    }
-}
-
-// Get person subscriptions - matches Python api_get_person_subscriptions function exactly
-#[utoipa::path(
-    get,
-    path = "/person/subscriptions/{user_id}",
-    tag = "settings",
-    summary = "Get person subscriptions",
-    params(("user_id" = i32, Path)),
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn get_person_subscriptions(
-    State(state): State<AppState>,
-    Path(user_id): Path<i32>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Check authorization - web key or user can only get their own subscriptions
-    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-
-    if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only retrieve your own subscriptions!"));
-    }
-
-    let subscriptions = state.db_pool.get_person_subscriptions(user_id).await?;
-    Ok(Json(serde_json::json!({
-        "subscriptions": subscriptions
-    })))
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-pub struct PersonEpisodesQuery {
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
-
-// Get person episodes - matches Python api_return_person_episodes function exactly
-#[utoipa::path(
-    get,
-    path = "/person/episodes/{user_id}/{person_id}",
-    tag = "settings",
-    summary = "Get person episodes",
-    params(PersonEpisodesQuery, ("user_id" = i32, Path), ("person_id" = i32, Path)),
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn get_person_episodes(
-    State(state): State<AppState>,
-    Path((user_id, person_id)): Path<(i32, i32)>,
-    Query(params): Query<PersonEpisodesQuery>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Check authorization - web key or user can only get their own subscriptions
-    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-
-    if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only retrieve your own person episodes!"));
-    }
-
-    let limit = params.limit.unwrap_or(50);
-    let offset = params.offset.unwrap_or(0);
-    let episodes = state.db_pool.get_person_episodes(user_id, person_id, limit, offset).await?;
-    Ok(Json(serde_json::json!({
-        "episodes": episodes
-    })))
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-pub struct HostFeedQuery {
-    pub name: String,
-    pub person_id: Option<i32>,
-    pub include_podcasts: Option<bool>,
-}
-
-fn empty_host_feed(name: &str) -> serde_json::Value {
-    serde_json::json!({ "person": { "name": name, "image": null }, "podcasts": [], "episodes": [] })
-}
-
-// Unified host feed — the single source of a host's episodes (and the shows they appear in),
-// drawn from BOTH the Podcast Index person index and PodPeopleDB, viewable whether or not the
-// user is subscribed. Returns { person, podcasts, episodes }.
-//
-// - Subscribed, episodes-only callers (the subscribed-people list) take a fast path served from
-//   the cached PeopleEpisodes table.
-// - The host profile page takes the live path: a short-lived Redis cache holds the shared
-//   (non-user) feed by host name, and per-user interaction state is overlaid per request so the
-//   cache can be shared across users.
-#[utoipa::path(
-    get,
-    path = "/person/feed/{user_id}",
-    tag = "settings",
-    summary = "Get host feed",
-    params(HostFeedQuery, ("user_id" = i32, Path)),
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn get_host_feed(
-    State(state): State<AppState>,
-    Path(user_id): Path<i32>,
-    Query(params): Query<HostFeedQuery>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-    if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only retrieve your own host feed!"));
-    }
-
-    let include_podcasts = params.include_podcasts.unwrap_or(true);
-
-    // Fast path: subscribed host, episodes only — serve from the prebuilt PeopleEpisodes table.
-    if !include_podcasts {
-        if let Some(person_id) = params.person_id {
-            if person_id > 0 {
-                let episodes = state.db_pool.get_person_episodes(user_id, person_id, 300, 0).await?;
-                return Ok(Json(serde_json::json!({
-                    "person": { "name": params.name, "image": null },
-                    "podcasts": [],
-                    "episodes": episodes
-                })));
-            }
-        }
-    }
-
-    // Live path: serve the shared (non-user-specific) feed from a two-layer cache, then overlay
-    // this user's interaction state. Layers, fastest first:
-    //   1. Redis hot cache (5 min) — absorbs repeat visits.
-    //   2. HostFeedCache DB warm cache (24h) — survives Redis expiry/restart so a cold entry
-    //      doesn't force a full N-feed rebuild.
-    //   3. Live build (fetch + parse every feed the host appears in), then write both caches.
-    let cache_key = format!("host_feed:{}:{}", include_podcasts, params.name.to_lowercase());
-    const REDIS_TTL_SECS: u64 = 300;
-    const DB_CACHE_MAX_AGE_SECS: i64 = 86_400;
-
-    let mut feed: serde_json::Value = if let Ok(Some(cached)) = state.redis_client.get::<String>(&cache_key).await {
-        serde_json::from_str(&cached).unwrap_or_else(|_| empty_host_feed(&params.name))
-    } else if let Ok(Some(warm)) = state.db_pool.get_cached_host_feed(&cache_key, DB_CACHE_MAX_AGE_SECS).await {
-        // Warm DB hit — repopulate Redis so subsequent hits stay hot.
-        if let Ok(serialized) = serde_json::to_string(&warm) {
-            let _ = state.redis_client.set_ex(&cache_key, serialized, REDIS_TTL_SECS).await;
-        }
-        warm
-    } else {
-        let built = state.db_pool.build_host_feed_shared(&params.name, include_podcasts).await?;
-        if let Ok(serialized) = serde_json::to_string(&built) {
-            let _ = state.redis_client.set_ex(&cache_key, serialized.clone(), REDIS_TTL_SECS).await;
-            let _ = state.db_pool.set_cached_host_feed(&cache_key, &serialized).await;
-        }
-        built
-    };
-
-    state.db_pool.overlay_host_feed_user_state(user_id, &mut feed).await?;
-
-    Ok(Json(feed))
 }
 
 // Request struct for set_podcast_playback_speed - matches Python SetPlaybackSpeedPodcast model
@@ -3672,7 +3377,7 @@ pub async fn set_podcast_playback_speed(
     Json(request): Json<SetPlaybackSpeedPodcast>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3713,7 +3418,7 @@ pub async fn clear_podcast_playback_speed(
     Json(request): Json<ClearPlaybackSpeedPodcast>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3755,7 +3460,7 @@ pub async fn set_podcast_auto_download_delete_days(
     Json(request): Json<SetAutoDownloadDeleteDaysPodcast>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3797,7 +3502,7 @@ pub async fn clear_podcast_auto_download_delete_days(
     Json(request): Json<ClearAutoDownloadDeleteDaysPodcast>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3810,6 +3515,154 @@ pub async fn clear_podcast_auto_download_delete_days(
     state.db_pool.clear_podcast_auto_download_delete_days(request.user_id, request.podcast_id).await?;
 
     Ok(Json(serde_json::json!({ "message": "Podcast auto-delete downloads reset to global default." })))
+}
+
+// "Delete server downloads when I finish an episode": the user's default (no podcast_id) or a
+// podcast's effective value and whether it overrides the default.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct GetAutoDeleteOnCompleteRequest {
+    pub user_id: i32,
+    pub podcast_id: Option<i32>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/get_auto_delete_on_complete",
+    tag = "settings",
+    summary = "Get delete-downloads-when-finished",
+    request_body = GetAutoDeleteOnCompleteRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "`enabled` and, for a podcast, whether it is `customized`", body = serde_json::Value),
+        (status = 401, description = "Invalid or missing API key"),
+    ),
+)]
+pub async fn get_auto_delete_on_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GetAutoDeleteOnCompleteRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != request.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only view your own settings."));
+    }
+
+    let (enabled, customized) = state.db_pool.get_auto_delete_on_complete(request.user_id, request.podcast_id).await?;
+    Ok(Json(serde_json::json!({ "enabled": enabled, "customized": customized })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct SetAutoDeleteOnCompleteUser {
+    pub user_id: i32,
+    pub enabled: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/user/set_auto_delete_on_complete",
+    tag = "settings",
+    summary = "Set delete-downloads-when-finished (user default)",
+    request_body = SetAutoDeleteOnCompleteUser,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Invalid or missing API key"),
+    ),
+)]
+pub async fn set_auto_delete_on_complete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetAutoDeleteOnCompleteUser>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != request.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only modify your own settings."));
+    }
+
+    state.db_pool.set_auto_delete_on_complete_user(request.user_id, request.enabled).await?;
+    Ok(Json(serde_json::json!({ "detail": "Delete-when-finished setting updated." })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct SetUseGravatar {
+    pub user_id: i32,
+    pub enabled: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/user/set_use_gravatar",
+    tag = "settings",
+    summary = "Set whether the user's Gravatar is shown",
+    request_body = SetUseGravatar,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Invalid or missing API key"),
+    ),
+)]
+pub async fn set_use_gravatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetUseGravatar>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != request.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only modify your own settings."));
+    }
+
+    state.db_pool.set_use_gravatar(request.user_id, request.enabled).await?;
+    Ok(Json(serde_json::json!({ "detail": "Gravatar setting updated." })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct SetAutoDeleteOnCompletePodcast {
+    pub user_id: i32,
+    pub podcast_id: i32,
+    /// `null` goes back to the user's default.
+    pub enabled: Option<bool>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/podcast/set_auto_delete_on_complete",
+    tag = "settings",
+    summary = "Set or clear a podcast's delete-downloads-when-finished",
+    request_body = SetAutoDeleteOnCompletePodcast,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Invalid or missing API key"),
+    ),
+)]
+pub async fn set_podcast_auto_delete_on_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetAutoDeleteOnCompletePodcast>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != request.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only modify your own podcasts."));
+    }
+
+    state.db_pool.set_podcast_auto_delete_on_complete(request.user_id, request.podcast_id, request.enabled).await?;
+    Ok(Json(serde_json::json!({ "detail": "Podcast delete-when-finished setting updated." })))
 }
 
 // Request struct for enable_auto_download - matches Python AutoDownloadRequest model
@@ -3839,7 +3692,7 @@ pub async fn enable_auto_download(
     Json(request): Json<AutoDownloadRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3880,7 +3733,7 @@ pub async fn enable_auto_queue(
     Json(request): Json<AutoQueueRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3920,7 +3773,7 @@ pub async fn enable_auto_play_next(
     Json(request): Json<AutoPlayNextRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
@@ -3960,7 +3813,7 @@ pub async fn toggle_podcast_notifications(
     Json(request): Json<TogglePodcastNotificationData>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -4006,7 +3859,7 @@ pub async fn toggle_podcast_favorite(
     Json(request): Json<TogglePodcastFavoriteData>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4054,7 +3907,7 @@ pub async fn adjust_skip_times(
     Json(request): Json<SkipTimesRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -4069,8 +3922,8 @@ pub async fn adjust_skip_times(
     Ok(Json(serde_json::json!({ "detail": "Skip times updated." })))
 }
 
-// Report whether the optional AI sidecar (#726) is available, so clients can
-// show/hide AI features (transcription, later ad-detection/RAG).
+// Report whether AI features can be used, so clients can show or hide them. `available` is the
+// one to gate on: the sidecar is connected and an admin hasn't turned AI off.
 #[utoipa::path(
     get,
     path = "/ai_status",
@@ -4087,7 +3940,7 @@ pub async fn ai_status(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let available = state.ai_available.is_available();
     // Per-capability readiness: transcription needs a whisper model (always defaulted); ad removal
     // needs a configured LLM backend (a local model, or a remote URL).
@@ -4106,10 +3959,14 @@ pub async fn ai_status(
     } else {
         (false, false)
     };
+    let downloads_enabled = state.downloads_enabled().await.unwrap_or(false);
     Ok(Json(serde_json::json!({
         "available": available,
+        "enabled": state.ai_available.is_enabled(),
+        "connected": state.ai_available.is_connected(),
         "transcription_ready": transcription_ready,
         "ad_removal_ready": ad_removal_ready,
+        "downloads_enabled": downloads_enabled,
     })))
 }
 
@@ -4143,13 +4000,14 @@ pub async fn transcribe_episode(
     Json(request): Json<TranscribeEpisodeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     if key_id != request.user_id && !is_web_key {
         return Err(AppError::forbidden("You can only process your own episodes."));
     }
+    crate::handlers::require_episode_owner(&state, request.user_id, request.episode_id, false).await?;
     if !state.ai_available.is_available() {
         return Err(AppError::service_unavailable("AI service is not available."));
     }
@@ -4160,6 +4018,68 @@ pub async fn transcribe_episode(
         .await?;
 
     Ok(Json(serde_json::json!({ "task_id": task_id, "detail": "Transcription started." })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct BulkTranscribeEpisodesRequest {
+    pub episode_ids: Vec<i32>,
+    pub user_id: i32,
+    /// Re-transcribe episodes that already have a transcript.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Queue transcriptions for several episodes. They run one at a time; episodes that already
+/// have a transcript are skipped unless `force` is set.
+#[utoipa::path(
+    post,
+    path = "/bulk_transcribe_episodes",
+    tag = "settings",
+    summary = "Queue transcriptions for several episodes (AI sidecar)",
+    request_body = BulkTranscribeEpisodesRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Queued; one task id per episode", body = serde_json::Value),
+        (status = 400, description = "No episodes given"),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 404, description = "An episode isn't one of the user's"),
+        (status = 503, description = "AI service unavailable"),
+    ),
+)]
+pub async fn bulk_transcribe_episodes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<BulkTranscribeEpisodesRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != request.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only process your own episodes."));
+    }
+    let mut episode_ids = request.episode_ids;
+    let mut seen = std::collections::HashSet::new();
+    episode_ids.retain(|id| seen.insert(*id));
+    if episode_ids.is_empty() {
+        return Err(AppError::bad_request("No episodes given."));
+    }
+    crate::handlers::require_episodes_owner(&state, request.user_id, &episode_ids, false).await?;
+    if !state.ai_available.is_available() {
+        return Err(AppError::service_unavailable("AI service is not available."));
+    }
+
+    let count = episode_ids.len();
+    let task_ids = state
+        .task_spawner
+        .spawn_bulk_transcribe(episode_ids, request.user_id, request.force)
+        .await?;
+
+    Ok(Json(serde_json::json!({
+        "task_ids": task_ids,
+        "detail": format!("Queued {} episode{} for transcription.", count, if count == 1 { "" } else { "s" }),
+    })))
 }
 
 // Read the stored generated transcript for an episode
@@ -4187,19 +4107,75 @@ pub async fn get_episode_transcript(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     if key_id != query.user_id && !is_web_key {
         return Err(AppError::forbidden("You can only view your own episodes."));
     }
+    crate::handlers::require_episode_owner(&state, query.user_id, query.episode_id, false).await?;
 
     let transcript = crate::services::transcription::get_episode_transcript(&state.db_pool, query.episode_id)
         .await
         .map_err(|e| AppError::internal(&e))?;
 
     Ok(Json(serde_json::json!({ "transcript": transcript })))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct EpisodeTranscriptExportQuery {
+    pub episode_id: i32,
+    pub user_id: i32,
+    /// File format: srt, vtt or txt.
+    // A String, parsed after the key check, so a bad key gets 401 rather than 400.
+    #[param(value_type = crate::services::transcription::TranscriptFormat, inline)]
+    pub format: String,
+}
+
+/// Download an episode's generated transcript as a subtitle or text file.
+#[utoipa::path(
+    get,
+    path = "/episode_transcript_export",
+    tag = "settings",
+    summary = "Download the generated transcript as SRT, WebVTT or plain text",
+    params(EpisodeTranscriptExportQuery),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "The transcript file", content_type = "text/plain"),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 404, description = "No finished transcript for this episode"),
+    ),
+)]
+pub async fn export_episode_transcript(
+    State(state): State<AppState>,
+    Query(query): Query<EpisodeTranscriptExportQuery>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    if key_id != query.user_id && !is_web_key {
+        return Err(AppError::forbidden("You can only view your own episodes."));
+    }
+    crate::handlers::require_episode_owner(&state, query.user_id, query.episode_id, false).await?;
+    let format: crate::services::transcription::TranscriptFormat =
+        serde_json::from_value(serde_json::Value::String(query.format.to_ascii_lowercase()))
+            .map_err(|_| AppError::bad_request("format must be srt, vtt or txt"))?;
+
+    let body = crate::services::transcription::export_episode_transcript(&state.db_pool, query.episode_id, format)
+        .await
+        .map_err(|e| AppError::internal(&e))?
+        .ok_or_else(|| AppError::not_found("This episode has no finished transcript."))?;
+
+    let filename = format!("episode-{}-transcript.{}", query.episode_id, format.extension());
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, format.content_type())
+        .header(axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", filename))
+        .body(axum::body::Body::from(body))
+        .map_err(|e| AppError::internal(&format!("Failed to build response: {}", e)))
 }
 
 // Per-podcast auto-transcribe opt-in (get + set)
@@ -4229,7 +4205,7 @@ pub async fn adjust_auto_transcribe(
     Json(request): Json<AutoTranscribeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4270,7 +4246,7 @@ pub async fn get_auto_transcribe(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4278,6 +4254,7 @@ pub async fn get_auto_transcribe(
         return Err(AppError::forbidden("You can only view your own podcasts."));
     }
 
+    crate::handlers::require_podcast_owner(&state, query.user_id, query.podcast_id).await?;
     let enabled = crate::services::transcription::get_auto_transcribe(&state.db_pool, query.podcast_id)
         .await
         .map_err(|e| AppError::internal(&e))?;
@@ -4318,7 +4295,7 @@ pub async fn adjust_silence_trim(
     Json(request): Json<SilenceTrimRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4360,7 +4337,7 @@ pub async fn get_silence_trim(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4368,6 +4345,7 @@ pub async fn get_silence_trim(
         return Err(AppError::forbidden("You can only view your own podcasts."));
     }
 
+    crate::handlers::require_podcast_owner(&state, query.user_id, query.podcast_id).await?;
     let (enabled, threshold) =
         crate::services::audio_processing::get_trim_silence(&state.db_pool, query.podcast_id)
             .await
@@ -4401,13 +4379,14 @@ pub async fn get_episode_skip_segments(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     if key_id != query.user_id && !is_web_key {
         return Err(AppError::forbidden("You can only view your own episodes."));
     }
+    crate::handlers::require_episode_owner(&state, query.user_id, query.episode_id, false).await?;
 
     // Per-user view: enriches each segment with its DB id and (for ads) the requesting user's
     // effective status, so the player and transcript review UI share one shape.
@@ -4417,7 +4396,15 @@ pub async fn get_episode_skip_segments(
     .await
     .map_err(|e| AppError::internal(&e))?;
 
-    Ok(Json(serde_json::json!({ "segments": segments })))
+    // Which audio copy the ad times fit, so players can hold off skipping on a copy whose ads
+    // sit elsewhere (dynamically inserted ads differ between fetches).
+    let audio = if segments.iter().any(|s| s.kind == crate::services::ad_detection::KIND_AD) {
+        Some(crate::services::ad_detection::ad_audio_match(&state.db_pool, query.user_id, query.episode_id).await)
+    } else {
+        None
+    };
+
+    Ok(Json(serde_json::json!({ "segments": segments, "ad_audio": audio })))
 }
 
 // Manually (re-)run silence detection for one episode as a tracked background task
@@ -4447,13 +4434,14 @@ pub async fn detect_silence(
     Json(request): Json<DetectSilenceRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     if key_id != request.user_id && !is_web_key {
         return Err(AppError::forbidden("You can only process your own episodes."));
     }
+    crate::handlers::require_episode_owner(&state, request.user_id, request.episode_id, false).await?;
 
     let task_id = state
         .task_spawner
@@ -4472,6 +4460,10 @@ pub struct DetectAdsRequest {
     pub user_id: i32,
     #[serde(default)]
     pub force: bool,
+    /// Download the episode to the server first (when it isn't) and detect ads on that copy, so
+    /// ad times match what the user plays.
+    #[serde(default)]
+    pub download_first: bool,
 }
 
 #[utoipa::path(
@@ -4493,15 +4485,32 @@ pub async fn detect_ads(
     Json(request): Json<DetectAdsRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     if key_id != request.user_id && !is_web_key {
         return Err(AppError::forbidden("You can only process your own episodes."));
     }
+    crate::handlers::require_episode_owner(&state, request.user_id, request.episode_id, false).await?;
     if !state.ai_available.is_available() {
         return Err(AppError::service_unavailable("AI service is not available."));
+    }
+
+    if request.download_first && !state.db_pool.check_downloaded(request.user_id, request.episode_id, false).await? {
+        if !state.downloads_enabled().await? {
+            return Err(AppError::forbidden("Server downloads are disabled by the administrator."));
+        }
+        crate::services::ad_detection::request_detect_after_download(request.episode_id, request.user_id);
+        let task_id = state
+            .task_spawner
+            .spawn_download_podcast_episode(request.episode_id, request.user_id)
+            .await?;
+        return Ok(Json(serde_json::json!({
+            "task_id": task_id,
+            "waiting_for_download": true,
+            "detail": "Downloading to the server; ads will be detected on that copy when it finishes.",
+        })));
     }
 
     let task_id = state
@@ -4538,7 +4547,7 @@ pub async fn adjust_ad_segment_review(
     Json(request): Json<AdSegmentReviewRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4582,7 +4591,7 @@ pub async fn adjust_auto_ad_detect(
     Json(request): Json<AutoAdDetectRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4623,7 +4632,7 @@ pub async fn get_auto_ad_detect(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4631,6 +4640,7 @@ pub async fn get_auto_ad_detect(
         return Err(AppError::forbidden("You can only view your own podcasts."));
     }
 
+    crate::handlers::require_podcast_owner(&state, query.user_id, query.podcast_id).await?;
     let enabled = crate::services::ad_detection::get_auto_ad_detect(&state.db_pool, query.podcast_id)
         .await
         .map_err(|e| AppError::internal(&e))?;
@@ -4665,7 +4675,7 @@ pub async fn adjust_ad_skip_auto_activate(
     Json(request): Json<AdSkipAutoActivateRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4706,7 +4716,7 @@ pub async fn get_ad_skip_auto_activate(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -4714,6 +4724,7 @@ pub async fn get_ad_skip_auto_activate(
         return Err(AppError::forbidden("You can only view your own podcasts."));
     }
 
+    crate::handlers::require_podcast_owner(&state, query.user_id, query.podcast_id).await?;
     let enabled = crate::services::ad_detection::get_ad_skip_auto_activate(&state.db_pool, query.podcast_id)
         .await
         .map_err(|e| AppError::internal(&e))?;
@@ -4740,7 +4751,7 @@ pub async fn get_ai_settings(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4772,7 +4783,7 @@ pub async fn update_ai_settings(
     Json(request): Json<crate::services::ai_settings::AiSettingsUpdate>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4783,6 +4794,44 @@ pub async fn update_ai_settings(
         .map_err(|e| AppError::internal(&e))?;
 
     Ok(Json(serde_json::json!({ "detail": "AI settings updated." })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct AiEnabledRequest {
+    pub enabled: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/ai_enabled",
+    tag = "settings",
+    summary = "Turn every AI feature on or off for the server (admin)",
+    request_body = AiEnabledRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Admin access required"),
+    ),
+)]
+pub async fn set_ai_enabled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AiEnabledRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if !state.db_pool.user_admin_check(key_id).await? {
+        return Err(AppError::forbidden("Admin access required."));
+    }
+
+    crate::services::ai_settings::set_ai_enabled(&state.db_pool, request.enabled)
+        .await
+        .map_err(|e| AppError::internal(&e))?;
+    state.ai_available.set_enabled(request.enabled);
+
+    Ok(Json(serde_json::json!({ "enabled": request.enabled })))
 }
 
 #[utoipa::path(
@@ -4802,7 +4851,7 @@ pub async fn get_ytdlp_settings(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4836,7 +4885,7 @@ pub async fn update_ytdlp_settings(
     Json(request): Json<crate::services::ytdlp::YtDlpSettingsUpdate>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4866,7 +4915,7 @@ pub async fn trigger_ytdlp_update(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4913,7 +4962,7 @@ pub async fn get_ai_models(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4927,6 +4976,13 @@ pub async fn get_ai_models(
         .map_err(|e| AppError::internal(&e))?;
 
     Ok(Json(serde_json::json!({ "models": models })))
+}
+
+/// Trim whitespace and zero-width characters that ride along when a model name is
+/// copied from a web page; a trailing space becomes `%20` in the download URL.
+fn clean_model_name(value: Option<String>) -> Option<String> {
+    let invisible = |c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}');
+    value.map(|v| v.trim_matches(invisible).to_string()).filter(|v| !v.is_empty())
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -4958,7 +5014,7 @@ pub async fn ai_pull_model(
     Json(request): Json<AiPullModelRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if !state.db_pool.user_admin_check(key_id).await? {
         return Err(AppError::forbidden("Admin access required."));
@@ -4968,11 +5024,11 @@ pub async fn ai_pull_model(
     }
 
     let spec = crate::services::ai_client::PullSpec {
-        kind: request.kind,
-        model: request.model,
-        repo: request.repo,
-        filename: request.filename,
-        url: request.url,
+        kind: request.kind.trim().to_string(),
+        model: clean_model_name(Some(request.model)).unwrap_or_default(),
+        repo: clean_model_name(request.repo),
+        filename: clean_model_name(request.filename),
+        url: clean_model_name(request.url),
     };
     let task_id = state.task_spawner.spawn_pull_model(spec, key_id).await?;
 
@@ -5006,7 +5062,7 @@ pub async fn remove_category(
     Json(request): Json<RemoveCategoryData>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5047,7 +5103,7 @@ pub async fn add_category(
     Json(request): Json<AddCategoryData>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5079,7 +5135,7 @@ pub async fn get_user_rss_key(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id == 0 {
@@ -5119,7 +5175,7 @@ pub async fn verify_mfa(
     Json(request): Json<VerifyMfaRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization
     if !check_user_access(&state, &api_key, request.user_id).await? {
@@ -5131,20 +5187,9 @@ pub async fn verify_mfa(
     
     if let Some(secret_str) = secret {
         // Verify the TOTP code
-        use totp_rs::{Algorithm, TOTP, Secret};
+        let totp = crate::database::build_totp(&secret_str, "login")?;
         
-        let totp = TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            Secret::Encoded(secret_str.clone()).to_bytes().unwrap(),
-            Some("Pinepods".to_string()),
-            "login".to_string(),
-        ).map_err(|e| AppError::internal(&format!("Failed to create TOTP: {}", e)))?;
-        
-        let is_valid = totp.check_current(&request.mfa_code)
-            .map_err(|e| AppError::internal(&format!("Failed to verify TOTP: {}", e)))?;
+        let is_valid = totp.check_current(&request.mfa_code).is_some();
         
         Ok(Json(serde_json::json!({ "verified": is_valid })))
     } else {
@@ -5156,7 +5201,7 @@ pub async fn verify_mfa(
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ScheduleBackupRequest {
     pub user_id: i32,
-    pub cron_schedule: String, // e.g., "0 2 * * *" for daily at 2 AM
+    pub cron_schedule: String, // With seconds, e.g. "0 0 2 * * *" for daily at 2 AM
     pub enabled: bool,
     // Number of scheduled backups to keep; None/0 = keep all
     #[serde(default)]
@@ -5200,7 +5245,7 @@ pub async fn schedule_backup(
     Json(request): Json<ScheduleBackupRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5246,7 +5291,7 @@ pub async fn get_scheduled_backup(
     Json(request): Json<GetScheduledBackupRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5280,7 +5325,7 @@ pub async fn list_backup_files(
     Json(_request): Json<ListBackupFilesRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5292,8 +5337,8 @@ pub async fn list_backup_files(
 
     use std::fs;
     
-    let backup_dir = "/opt/pinepods/backups";
-    let backup_files = match fs::read_dir(backup_dir) {
+    let backup_dir = crate::paths::backups_dir();
+    let backup_files = match fs::read_dir(&backup_dir) {
         Ok(entries) => {
             let mut files = Vec::new();
             for entry in entries {
@@ -5325,13 +5370,22 @@ pub async fn list_backup_files(
             });
             files
         }
+        // No backup volume mounted yet: nothing to list, but the page still needs database_type.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => {
             return Err(AppError::internal("Failed to read backup directory"));
         }
     };
 
+    // SQLite backups need no database password, so the settings page can leave it out.
+    let database_type = match &state.db_pool {
+        crate::database::DatabasePool::Postgres(_) => "postgresql",
+        crate::database::DatabasePool::MySQL(_) => "mysql",
+        crate::database::DatabasePool::Sqlite(_) => "sqlite",
+    };
     Ok(Json(serde_json::json!({
-        "backup_files": backup_files
+        "backup_files": backup_files,
+        "database_type": database_type
     })))
 }
 
@@ -5354,7 +5408,7 @@ pub async fn restore_from_backup_file(
     Json(request): Json<RestoreBackupFileRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5370,7 +5424,7 @@ pub async fn restore_from_backup_file(
         return Err(AppError::bad_request("Invalid backup filename"));
     }
 
-    let backup_path = format!("/opt/pinepods/backups/{}", backup_filename);
+    let backup_path = format!("{}/{}", crate::paths::backups_dir(), backup_filename);
 
     // Check if file exists
     if !std::path::Path::new(&backup_path).exists() {
@@ -5384,23 +5438,28 @@ pub async fn restore_from_backup_file(
     // Clone for the async closure
     let backup_filename_for_closure = backup_filename.clone();
     let db_pool = state.db_pool.clone();
+    let merged = state.merged_episodes.clone();
 
     // Spawn restoration task
     let task_id = state.task_spawner.spawn_progress_task(
         "restore_from_backup_file".to_string(),
-        0, // System user
+        requesting_user_id,
         move |reporter| {
             let backup_path = backup_path.clone();
             let backup_filename = backup_filename_for_closure;
             let db_pool = db_pool.clone();
-            // Released (via Drop) when the restore task finishes.
-            let _restore_guard = restore_guard;
+            let merged = merged.clone();
             async move {
+                // Must live inside the future: it's only captured if used here, and it has
+                // to stay held until the restore ends.
+                let _restore_guard = restore_guard;
                 reporter.update_progress(10.0, Some("Starting restoration from backup file...".to_string())).await?;
                 reporter.update_progress(50.0, Some("Restoring database...".to_string())).await?;
 
                 // Clears existing data, then streams the dump into psql/mysql.
-                db_pool.restore_server_data_from_path(std::path::Path::new(&backup_path)).await?;
+                let result = db_pool.restore_server_data_from_path(std::path::Path::new(&backup_path)).await;
+                merged.reset();
+                result?;
 
                 reporter.update_progress(100.0, Some("Restoration completed successfully".to_string())).await?;
 
@@ -5437,7 +5496,7 @@ pub async fn delete_backup_file(
     Json(request): Json<DeleteBackupFileRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5453,7 +5512,7 @@ pub async fn delete_backup_file(
         return Err(AppError::bad_request("Invalid backup filename"));
     }
 
-    let backup_path = format!("/opt/pinepods/backups/{}", backup_filename);
+    let backup_path = format!("{}/{}", crate::paths::backups_dir(), backup_filename);
 
     if !std::path::Path::new(&backup_path).exists() {
         return Err(AppError::not_found("Backup file not found"));
@@ -5491,7 +5550,7 @@ pub async fn manual_backup_to_directory(
     Json(_request): Json<ManualBackupRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if user is admin
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -5504,91 +5563,97 @@ pub async fn manual_backup_to_directory(
     // Generate filename with timestamp
     let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let backup_filename = format!("manual_backup_{}.sql", timestamp);
-    let backup_path = format!("/opt/pinepods/backups/{}", backup_filename);
+    let backup_path = format!("{}/{}", crate::paths::backups_dir(), backup_filename);
 
     // Ensure backup directory exists
-    if let Err(e) = std::fs::create_dir_all("/opt/pinepods/backups") {
+    if let Err(e) = std::fs::create_dir_all(crate::paths::backups_dir()) {
         return Err(AppError::internal(&format!("Failed to create backup directory: {}", e)));
     }
     // Ownership is handled by running the process as PUID:PGID (see startup.sh); no chown needed.
 
     // Clone for the async closure
     let backup_filename_for_closure = backup_filename.clone();
+    let db_pool = state.db_pool.clone();
 
     // Spawn backup task
     let task_id = state.task_spawner.spawn_progress_task(
         "manual_backup_to_directory".to_string(),
-        0, // System user
+        requesting_user_id,
         move |reporter| {
             let backup_path = backup_path.clone();
             let backup_filename = backup_filename_for_closure;
+            let db_pool = db_pool.clone();
             async move {
                 reporter.update_progress(10.0, Some("Starting manual backup...".to_string())).await?;
                 
-                // Get database credentials from environment
-                let db_type = std::env::var("DB_TYPE").unwrap_or_else(|_| "postgresql".to_string());
-                let db_host = std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".to_string());
-                let db_name = std::env::var("DB_NAME").unwrap_or_else(|_| "pinepods_database".to_string());
-                let db_password = std::env::var("DB_PASSWORD")
-                    .map_err(|_| AppError::internal("Database password not found in environment"))?;
-                
-                reporter.update_progress(30.0, Some("Creating database backup...".to_string())).await?;
-                
-                // Use appropriate backup command based on database type
-                let output = if db_type.to_lowercase().contains("mysql") || db_type.to_lowercase().contains("mariadb") {
-                    let db_port = std::env::var("DB_PORT").unwrap_or_else(|_| "3306".to_string());
-                    let db_user = std::env::var("DB_USER").unwrap_or_else(|_| "root".to_string());
-                    
-                    tokio::process::Command::new("mysqldump")
-                        .args(&[
-                            "-h", &db_host,
-                            "-P", &db_port,
-                            "-u", &db_user,
-                            &format!("-p{}", db_password),
-                            "--single-transaction",
-                            "--routines",
-                            "--triggers",
-                            "--ssl-verify-server-cert=0",
-                            // Transient login-token tables: excluded for security and to avoid
-                            // cross-version schema drift on restore.
-                            &format!("--ignore-table={}.Sessions", db_name),
-                            &format!("--ignore-table={}.GpodderSessions", db_name),
-                            "--result-file", &backup_path,
-                            &db_name
-                        ])
-                        .output()
-                        .await
-                        .map_err(|e| AppError::internal(&format!("Failed to execute mysqldump: {}", e)))?
+                if let Some(result) = db_pool.sqlite_backup_to(std::path::Path::new(&backup_path)).await {
+                    result?;
                 } else {
-                    // PostgreSQL
-                    let db_port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".to_string());
-                    let db_user = std::env::var("DB_USER").unwrap_or_else(|_| "postgres".to_string());
+                    // Get database credentials from environment
+                    let db_type = std::env::var("DB_TYPE").unwrap_or_else(|_| "postgresql".to_string());
+                    let db_host = std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".to_string());
+                    let db_name = std::env::var("DB_NAME").unwrap_or_else(|_| "pinepods_database".to_string());
+                    let db_password = std::env::var("DB_PASSWORD")
+                        .map_err(|_| AppError::internal("Database password not found in environment"))?;
+                
+                    reporter.update_progress(30.0, Some("Creating database backup...".to_string())).await?;
+                
+                    // Use appropriate backup command based on database type
+                    let output = if db_type.to_lowercase().contains("mysql") || db_type.to_lowercase().contains("mariadb") {
+                        let db_port = std::env::var("DB_PORT").unwrap_or_else(|_| "3306".to_string());
+                        let db_user = std::env::var("DB_USER").unwrap_or_else(|_| "root".to_string());
                     
-                    tokio::process::Command::new("pg_dump")
-                        .env("PGPASSWORD", db_password)
-                        .args(&[
-                            "-h", &db_host,
-                            "-p", &db_port,
-                            "-U", &db_user,
-                            "-d", &db_name,
-                            "--clean",
-                            "--if-exists",
-                            "--no-owner",
-                            "--no-privileges",
-                            // Transient login-token tables: excluded for security and to avoid
-                            // cross-version schema drift on restore.
-                            "--exclude-table-data=public.\"Sessions\"",
-                            "--exclude-table-data=public.\"GpodderSessions\"",
-                            "-f", &backup_path
-                        ])
-                        .output()
-                        .await
-                        .map_err(|e| AppError::internal(&format!("Failed to execute pg_dump: {}", e)))?
-                };
+                        tokio::process::Command::new("mysqldump")
+                            .args(&[
+                                "-h", &db_host,
+                                "-P", &db_port,
+                                "-u", &db_user,
+                                &format!("-p{}", db_password),
+                                "--single-transaction",
+                                "--routines",
+                                "--triggers",
+                                "--ssl-verify-server-cert=0",
+                                // Transient login-token tables: excluded for security and to avoid
+                                // cross-version schema drift on restore.
+                                &format!("--ignore-table={}.Sessions", db_name),
+                                &format!("--ignore-table={}.GpodderSessions", db_name),
+                                "--result-file", &backup_path,
+                                &db_name
+                            ])
+                            .output()
+                            .await
+                            .map_err(|e| AppError::internal(&format!("Failed to execute mysqldump: {}", e)))?
+                    } else {
+                        // PostgreSQL
+                        let db_port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".to_string());
+                        let db_user = std::env::var("DB_USER").unwrap_or_else(|_| "postgres".to_string());
+                    
+                        tokio::process::Command::new("pg_dump")
+                            .env("PGPASSWORD", db_password)
+                            .args(&[
+                                "-h", &db_host,
+                                "-p", &db_port,
+                                "-U", &db_user,
+                                "-d", &db_name,
+                                "--clean",
+                                "--if-exists",
+                                "--no-owner",
+                                "--no-privileges",
+                                // Transient login-token tables: excluded for security and to avoid
+                                // cross-version schema drift on restore.
+                                "--exclude-table-data=public.\"Sessions\"",
+                                "--exclude-table-data=public.\"GpodderSessions\"",
+                                "-f", &backup_path
+                            ])
+                            .output()
+                            .await
+                            .map_err(|e| AppError::internal(&format!("Failed to execute pg_dump: {}", e)))?
+                    };
 
-                if !output.status.success() {
-                    let error_msg = String::from_utf8_lossy(&output.stderr);
-                    return Err(AppError::internal(&format!("Backup failed: {}", error_msg)));
+                    if !output.status.success() {
+                        let error_msg = String::from_utf8_lossy(&output.stderr);
+                        return Err(AppError::internal(&format!("Backup failed: {}", error_msg)));
+                    }
                 }
 
                 reporter.update_progress(90.0, Some("Finalizing backup...".to_string())).await?;
@@ -5826,6 +5891,7 @@ pub async fn get_ignored_podcasts(
     path = "/get_user_language",
     tag = "settings",
     summary = "Get user language",
+    params(("user_id" = i32, Query)),
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = UserLanguageResponse),
@@ -5838,7 +5904,7 @@ pub async fn get_user_language(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<UserLanguageResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let user_id: i32 = params
         .get("user_id")
@@ -5846,7 +5912,7 @@ pub async fn get_user_language(
         .parse()
         .map_err(|_| AppError::bad_request("Invalid user_id format"))?;
     
-    check_user_access(&state, &api_key, user_id).await?;
+    crate::handlers::require_user_access(&state, &api_key, user_id).await?;
     
     let language = state.db_pool.get_user_language(user_id).await?;
     
@@ -5872,9 +5938,9 @@ pub async fn update_user_language(
     Json(request): Json<LanguageUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
-    check_user_access(&state, &api_key, request.user_id).await?;
+    crate::handlers::require_user_access(&state, &api_key, request.user_id).await?;
     
     let success = state.db_pool.update_user_language(request.user_id, &request.language).await?;
     
@@ -5894,14 +5960,13 @@ pub async fn update_user_language(
     path = "/get_available_languages",
     tag = "settings",
     summary = "Get available languages",
-    security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = AvailableLanguagesResponse),
-        (status = 401, description = "Invalid or missing API key"),
     ),
 )]
 pub async fn get_available_languages() -> Result<Json<AvailableLanguagesResponse>, AppError> {
-    let translations_dir = std::path::Path::new("/var/www/html/static/translations");
+    let translations_dir = crate::paths::translations_dir();
+    let translations_dir = std::path::Path::new(&translations_dir);
     
     let mut languages = Vec::new();
     
@@ -5991,10 +6056,8 @@ pub async fn get_available_languages() -> Result<Json<AvailableLanguagesResponse
     path = "/get_server_default_language",
     tag = "settings",
     summary = "Get server default language",
-    security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing API key"),
     ),
 )]
 pub async fn get_server_default_language() -> Result<Json<serde_json::Value>, AppError> {
@@ -6040,7 +6103,7 @@ pub async fn set_global_podcast_cover_preference(
     Json(request): Json<SetGlobalPodcastCoverPreference>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only set their own preference
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -6087,7 +6150,7 @@ pub async fn set_podcast_cover_preference(
     Json(request): Json<SetPodcastCoverPreference>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -6128,7 +6191,7 @@ pub async fn clear_podcast_cover_preference(
     Json(request): Json<ClearPodcastCoverPreference>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only modify their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -6161,7 +6224,7 @@ pub async fn get_global_podcast_cover_preference(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let user_id: i32 = params
         .get("user_id")
@@ -6216,7 +6279,7 @@ pub async fn get_user_shared_links(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if user_id_from_api_key != user_id {
@@ -6251,7 +6314,7 @@ pub async fn delete_shared_link(
     Json(request): Json<DeleteSharedLinkRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let deleted = state.db_pool.delete_user_shared_episode(&request.share_code, user_id).await?;
@@ -6288,7 +6351,7 @@ pub async fn extend_shared_link(
     Json(request): Json<ExtendSharedLinkRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     if request.days < 1 || request.days > 365 {
         return Err(AppError::bad_request("Days must be between 1 and 365."));
@@ -6322,7 +6385,7 @@ pub async fn get_custom_themes(
     Path(user_id): Path<i32>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -6353,7 +6416,7 @@ pub async fn create_custom_theme(
     Json(request): Json<crate::models::CreateCustomThemeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -6384,7 +6447,7 @@ pub async fn delete_custom_theme(
     Json(request): Json<crate::models::DeleteCustomThemeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -6397,3 +6460,39 @@ pub async fn delete_custom_theme(
     Ok(Json(serde_json::json!({ "message": "Custom theme deleted successfully" })))
 }
 
+
+#[cfg(test)]
+mod backup_error_tests {
+    use super::*;
+
+    #[test]
+    fn wrong_password_is_a_bad_request() {
+        let pg = "pg_dump: last built-in OID is 16383\npg_dump: error: connection to server at \"db\" (172.18.0.2), port 5432 failed: FATAL:  password authentication failed for user \"postgres\"\n";
+        let my = "mysqldump: Got error: 1045: \"Access denied for user 'root'@'172.18.0.3' (using password: YES)\" when trying to connect\n";
+        for stderr in [pg, my] {
+            let err = backup_failure_error(false, stderr);
+            assert!(matches!(err, AppError::BadRequest(ref m) if m == "Incorrect database password"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn other_failures_report_the_error_line() {
+        let stderr = "pg_dump: reading extensions\npg_dump: error: connection to server at \"db\", port 5432 failed: Connection refused\npg_dump: detail: Is the server running?\n";
+        let err = backup_failure_error(false, stderr);
+        assert!(matches!(err, AppError::Internal(ref m) if m.contains("Connection refused")), "{err:?}");
+        assert!(matches!(backup_failure_error(true, ""), AppError::Internal(ref m) if m.contains("no output")));
+    }
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::clean_model_name;
+
+    #[test]
+    fn copied_model_names_lose_stray_whitespace() {
+        assert_eq!(clean_model_name(Some("whisper-small-q4_0.gguf ".into())).as_deref(), Some("whisper-small-q4_0.gguf"));
+        assert_eq!(clean_model_name(Some("\u{a0}oxide-lab/whisper-small-GGUF\u{200b}".into())).as_deref(), Some("oxide-lab/whisper-small-GGUF"));
+        assert_eq!(clean_model_name(Some("  ".into())), None);
+        assert_eq!(clean_model_name(None), None);
+    }
+}

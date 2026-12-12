@@ -9,11 +9,12 @@ use crate::requests::login_requests::GetApiDetails;
 use crate::requests::pod_req::PodcastResponseExtra;
 
 use crate::requests::pod_req::{
-    Chapter, Funding, HomeOverview, Person, Playlist, PodcastResponse, PodrollItem, QueuedEpisodesResponse,
+    Chapter, Funding, HomeOverview, Playlist, PodcastResponse, PodrollItem, QueuedEpisodesResponse,
     RefreshProgress, SharedEpisodeResponse, Transcript, Value,
 };
+use crate::requests::people_req::CreditedPerson;
 use crate::requests::search_pods::{
-    PeopleFeedResult, PodcastFeedResult, PodcastSearchResult, SearchResponse, YouTubeChannel,
+    PodcastFeedResult, PodcastSearchResult, SearchResponse, YouTubeChannel,
     YouTubeSearchResults,
 };
 use crate::requests::stat_reqs::{UserStats, ExtendedUserStats};
@@ -126,7 +127,6 @@ pub struct EpisodeDetailState {
 pub struct SearchState {
     pub search_results: Option<PodcastSearchResult>,
     pub podcast_feed_results: Option<PodcastFeedResult>,
-    pub people_feed_results: Option<PeopleFeedResult>,
     pub search_episodes: Option<SearchResponse>,
     pub youtube_search_results: Option<YouTubeSearchResults>,
     pub selected_youtube_channel: Option<YouTubeChannel>,
@@ -204,7 +204,42 @@ pub struct NotificationState {
     pub error_message: Option<String>,
     pub active_tasks: Option<Vec<TaskProgress>>,
     pub messages: Vec<NotificationMessage>,
+    /// Notices this client raises itself (ids start with `local:`). Shown with `messages`, but
+    /// kept apart because server refreshes replace `messages` wholesale.
+    pub local_messages: Vec<NotificationMessage>,
     pub refresh_progress: Option<RefreshProgress>,
+}
+
+/// localStorage key remembering a dismissed local notice's title, so it stays hidden until
+/// its text changes (for example the count it reports).
+fn dismissed_notice_key(id: &str) -> String {
+    format!("pinepods_dismissed_{id}")
+}
+
+impl NotificationState {
+    /// Show a client-side notice in the Activity center unless this exact text was dismissed.
+    pub fn show_local_notice(&mut self, notice: NotificationMessage) {
+        let storage = window().and_then(|w| w.local_storage().ok().flatten());
+        let dismissed = storage
+            .and_then(|s| s.get_item(&dismissed_notice_key(&notice.id)).ok().flatten())
+            .map_or(false, |title| title == notice.title);
+        self.local_messages.retain(|m| m.id != notice.id);
+        if !dismissed {
+            self.local_messages.insert(0, notice);
+        }
+    }
+
+    /// Dismiss a client-side notice and remember it. Returns false for server messages.
+    pub fn dismiss_local_notice(&mut self, id: &str) -> bool {
+        let Some(pos) = self.local_messages.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let notice = self.local_messages.remove(pos);
+        if let Some(storage) = window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = storage.set_item(&dismissed_notice_key(id), &notice.title);
+        }
+        true
+    }
 }
 
 /// Drives the global "Add to Collection" picker overlay. Kept as its own store so a
@@ -214,6 +249,9 @@ pub struct NotificationState {
 pub struct CollectionModalState {
     pub open: bool,
     pub episode: Option<Episode>,
+    /// Multi-select mode: `(episode_id, is_youtube)` for every selected episode. When non-empty
+    /// the picker adds them all to the chosen collection instead of toggling `episode`.
+    pub bulk_episodes: Vec<(i32, bool)>,
     /// Broadcast when an episode is removed from a collection via this global picker modal, so a
     /// collection page currently showing that collection can drop the card live without a refetch.
     /// `(episode_id, collection_id, nonce)`; the nonce distinguishes repeated removals so a
@@ -495,10 +533,13 @@ pub struct UIState {
     pub current_chapter_index: Option<usize>,
     // Auto-skip ranges (silence #727; later ads #790) for the currently-playing episode.
     pub skip_segments: Option<Vec<crate::requests::pod_req::SkipSegment>>,
-    pub podcast_people: Option<Vec<Person>>,
-    pub episode_people: Option<Vec<Person>>,
+    // Which audio copy the ad ranges fit (dynamically inserted ads move between copies).
+    pub ad_audio: Option<crate::requests::pod_req::AdAudio>,
+    pub podcast_people: Option<Vec<CreditedPerson>>,
+    pub podcast_guests: Option<Vec<CreditedPerson>>,
+    pub episode_people: Option<Vec<CreditedPerson>>,
     pub episode_transcript: Option<Vec<Transcript>>,
-    pub episode_page_people: Option<Vec<Person>>,
+    pub episode_page_people: Option<Vec<CreditedPerson>>,
     pub episode_page_transcript: Option<Vec<Transcript>>,
     pub episode_page_chapters: Option<Vec<Chapter>>,
     pub podcast_funding: Option<Vec<Funding>>,
@@ -711,6 +752,37 @@ impl AppState {
             false
         }
     }
+
+    /// Copy the desktop app's saved login into localStorage, where the startup auto-login
+    /// reads it. Runs before the app renders; does nothing outside Tauri.
+    pub async fn load_tauri_credentials() {
+        if !Self::is_tauri() {
+            return;
+        }
+        let Some(storage) = window().and_then(|w| w.local_storage().ok().flatten()) else { return };
+        for key in ["userState", "userAuthState", "serverState"] {
+            let args = serde_wasm_bindgen::to_value(&json!({ "key": key })).unwrap();
+            if let Ok(value) = tauri_invoke("get_credentials", args).await {
+                if let Some(value) = value.as_string() {
+                    let _ = storage.set_item(key, &value);
+                }
+            }
+        }
+    }
+
+    /// Delete the desktop app's saved login so the next launch starts signed out.
+    pub async fn clear_tauri_credentials() {
+        if Self::is_tauri() {
+            let _ = tauri_invoke("clear_all_credentials", JsValue::NULL).await;
+        }
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    // Rejects when the command fails (e.g. no saved credential yet).
+    #[wasm_bindgen(catch, js_namespace = ["window", "__TAURI__", "core"], js_name = invoke)]
+    async fn tauri_invoke(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
 }
 
 #[derive(Default, Clone, PartialEq, Store, Debug)]
@@ -726,4 +798,23 @@ pub struct FilterState {
 #[allow(dead_code)]
 pub struct PodcastState {
     pub added_podcast_urls: HashSet<String>,
+}
+
+/// What the server has turned on: the search service (search, Discover) and PodPeopleDB.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ServerFeatures {
+    pub search: bool,
+    pub people: bool,
+}
+
+#[yew::hook]
+pub fn use_server_features() -> ServerFeatures {
+    let features = yewdux::prelude::use_selector(|state: &AppState| {
+        state
+            .server_details
+            .as_ref()
+            .map(|d| (d.search_enabled, d.people_enabled))
+            .unwrap_or((true, true))
+    });
+    ServerFeatures { search: features.0, people: features.1 }
 }

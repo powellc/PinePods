@@ -1,0 +1,143 @@
+name: rust-api tests
+
+permissions:
+  contents: read
+
+# Unit tests plus the integration suite (rust-api/tests/integration): the real router
+# against real, freshly migrated Postgres and MariaDB databases and Valkey. Also triggered
+# by migration changes, since the suite builds its schema from database_functions/.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'rust-api/**'
+      - 'database_functions/**'
+      - 'startup/setup_database_new.py'
+      - 'mobile/lib/services/pinepods/**'
+      - 'mobile/lib/entities/**'
+      - 'mobile/test/contract/**'
+      - '.python-version'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/actions/setup-uv/**'
+      - '.github/workflows/rust-api-tests.yml'
+  pull_request:
+    paths:
+      - 'rust-api/**'
+      - 'database_functions/**'
+      - 'startup/setup_database_new.py'
+      - 'mobile/lib/services/pinepods/**'
+      - 'mobile/lib/entities/**'
+      - 'mobile/test/contract/**'
+      - '.python-version'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/actions/setup-uv/**'
+      - '.github/workflows/rust-api-tests.yml'
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgresql, mariadb, sqlite]
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pinepods
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: postgres
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U pinepods"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: testpass
+        ports:
+          - 33307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 56380:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-api
+
+      - name: Set up uv (schema migrations)
+        uses: ./.github/actions/setup-uv
+
+      - name: Database startup unit tests
+        run: python -m unittest discover -s startup -p 'test_*.py'
+
+      - name: Install migration dependencies
+        run: |
+          # Backup tests run the real dump tools, which must match the server's major version.
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -qy postgresql-client-17 mariadb-client ffmpeg
+          # Production runs migrations with the mariadb connector; use it when it installs,
+          # otherwise migrations fall back to mysql-connector-python.
+          if sudo apt-get install -qy libmariadb-dev; then
+            uv sync --locked --extra mariadb
+          else
+            echo "::warning::libmariadb-dev unavailable; using mysql-connector-python for migrations"
+            uv sync --locked --extra mysql
+          fi
+
+      - name: Unit tests
+        working-directory: rust-api
+        run: cargo test --lib --bins
+
+      - name: Integration tests (${{ matrix.db }})
+        working-directory: rust-api
+        env:
+          PINEPODS_TEST_EXTERNAL_SERVICES: "1"
+          PINEPODS_TEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: scripts/integration-tests.sh --db ${{ matrix.db }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.47.9"
+          channel: "stable"
+          cache: true
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: flutter pub get
+
+      - name: The mobile app's API client against this server (${{ matrix.db }})
+        working-directory: rust-api
+        env:
+          PINEPODS_TEST_EXTERNAL_SERVICES: "1"
+          PINEPODS_TEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: scripts/integration-tests.sh --db ${{ matrix.db }} -- -- --ignored mobile_contract

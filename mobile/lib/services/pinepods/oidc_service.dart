@@ -4,9 +4,10 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class OidcService {
-  static const String userAgent = 'PinePods Mobile/1.0';
+  static const String userAgent = 'PinePods Mobile/1.0'; // i18n-ignore
   static const String callbackUrlScheme = 'pinepods';
   static const String callbackPath = '/auth/callback';
   
@@ -45,6 +46,21 @@ class OidcService {
     );
   }
   
+  /// State of the login this app started and hasn't finished. A callback link carrying any other
+  /// state (or arriving with no login in progress) must not sign the app in.
+  static String? _pendingState;
+
+  /// Whether [state] belongs to the login in progress. Clears it either way.
+  static bool takePendingState(String? state) {
+    final expected = _pendingState;
+    _pendingState = null;
+    return expected != null && state == expected;
+  }
+
+  static void rememberPendingState(String state) => _pendingState = state;
+
+  static void clearPendingState() => _pendingState = null;
+
   /// Generate random state parameter
   static String generateState() {
     final random = Random.secure();
@@ -59,6 +75,7 @@ class OidcService {
     required String clientId,
     String? originUrl,
     String? codeVerifier,
+    String? redirectUri,
   }) async {
     try {
       final normalizedUrl = serverUrl.trim().replaceAll(RegExp(r'/$'), '');
@@ -69,6 +86,8 @@ class OidcService {
         'client_id': clientId,
         'origin_url': originUrl,
         'code_verifier': codeVerifier,
+        // The server repeats this exact value in the token request.
+        'redirect_uri': ?redirectUri,
       });
       
       final response = await http.post(
@@ -94,6 +113,9 @@ class OidcService {
     OidcPkce? pkce,
   }) async {
     try {
+      final redirectUri =
+          '${serverUrl.trim().replaceAll(RegExp(r'/$'), '')}/api/auth/callback';
+
       // Store state on server first - use the app deep link as the origin so the
       // backend redirects the result back to the native auth session via the
       // custom scheme (captured by flutter_web_auth_2).
@@ -103,11 +125,13 @@ class OidcService {
         clientId: provider.clientId,
         originUrl: '$callbackUrlScheme:/$callbackPath', // pinepods://auth/callback
         codeVerifier: pkce?.codeVerifier, // Include PKCE code verifier
+        redirectUri: redirectUri,
       );
       
       if (!stateStored) {
         return null;
       }
+      rememberPendingState(state);
       
       // Build authorization URL
       final authUri = Uri.parse(provider.authorizationUrl);
@@ -115,7 +139,7 @@ class OidcService {
         'client_id': provider.clientId,
         'response_type': 'code',
         'scope': provider.scope,
-        'redirect_uri': '$serverUrl/api/auth/callback',
+        'redirect_uri': redirectUri,
         'state': state,
       };
       
@@ -143,7 +167,7 @@ class OidcService {
       // Check for error
       if (queryParams.containsKey('error')) {
         return OidcCallbackResult.error(
-          error: queryParams['error'] ?? 'Unknown error',
+          error: queryParams['error'] ?? L.current.unknown_error_occurred,
           errorDescription: queryParams['error_description'],
         );
       }
@@ -170,7 +194,7 @@ class OidcService {
       
       return OidcCallbackResult.error(
         error: 'missing_parameters',
-        errorDescription: 'Neither API key nor authorization code found in callback',
+        errorDescription: 'Neither API key nor authorization code found in callback', // i18n-ignore
       );
     } catch (e) {
       return OidcCallbackResult.error(
@@ -220,11 +244,11 @@ class OidcService {
       } else {
         final errorData = jsonDecode(response.body);
         return OidcAuthResult.failure(
-          errorData['error'] ?? 'Authentication failed',
+          errorData['error'] ?? L.current.authentication_failed_plain,
         );
       }
     } catch (e) {
-      return OidcAuthResult.failure('Network error: ${e.toString()}');
+      return OidcAuthResult.failure(L.current.network_error(e.toString()));
     }
   }
   
@@ -287,7 +311,7 @@ class OidcProvider {
   }
 
   /// Get display text for the provider button
-  String get displayText => buttonText ?? 'Login with $providerName';
+  String get displayText => buttonText ?? L.current.login_with_provider(providerName);
   
   /// Get button color or default
   String get buttonColorHex => buttonColor ?? '#007bff';

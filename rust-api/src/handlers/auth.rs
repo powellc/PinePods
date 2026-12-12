@@ -76,8 +76,12 @@ pub struct UserDetails {
     pub Fullname: Option<String>,
     pub Username: Option<String>,
     pub Email: Option<String>,
+    /// Always null: the password hash is never sent to clients. Kept for response compatibility.
     pub Hashed_PW: Option<String>,
+    /// Always null; kept for response compatibility.
     pub Salt: Option<String>,
+    /// Whether the clients show the user's Gravatar. Off by default.
+    pub UseGravatar: bool,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -188,6 +192,10 @@ pub struct ConfigResponse {
     pub proxy_protocol: String,
     pub reverse_proxy: String,
     pub people_url: String,
+    /// False with `SEARCH_ENABLED=false`: hide search and Discover; podcasts are added by feed URL.
+    pub search_enabled: bool,
+    /// False with `PEOPLE_ENABLED=false`: PodPeopleDB is off; people added stay on this server.
+    pub people_enabled: bool,
 }
 
 // Extract basic auth credentials from Authorization header
@@ -407,7 +415,12 @@ pub async fn get_self_service_status(
     State(state): State<AppState>,
 ) -> Result<Json<SelfServiceStatusResponse>, AppError> {
     let status = state.db_pool.get_self_service_status().await?;
-    
+
+    // A demo signs visitors up through "Try the demo", and never offers to create the admin.
+    if state.config.demo.enabled {
+        return Ok(Json(SelfServiceStatusResponse { status: false, first_admin_created: true }));
+    }
+
     Ok(Json(SelfServiceStatusResponse {
         status: status.status,
         first_admin_created: status.admin_exists,
@@ -440,7 +453,9 @@ pub async fn get_public_oidc_providers(
             button_color: p.button_color,
             button_text: p.button_text,
             button_text_color: p.button_text_color,
-            icon_svg: p.icon_svg,
+            // Env-configured providers store "" when OIDC_ICON_SVG is unset; an empty icon slot
+            // would push the button text off centre.
+            icon_svg: p.icon_svg.filter(|s| !s.trim().is_empty()),
         })
         .collect();
     
@@ -531,8 +546,8 @@ pub async fn get_config(
     let proxy_port = std::env::var("PINEPODS_PORT").unwrap_or_else(|_| "8040".to_string());
     let proxy_protocol = std::env::var("PROXY_PROTOCOL").unwrap_or_else(|_| "http".to_string());
     let reverse_proxy = std::env::var("REVERSE_PROXY").unwrap_or_else(|_| "False".to_string());
-    let api_url = std::env::var("SEARCH_API_URL").unwrap_or_else(|_| "https://search.pinepods.online/api/search".to_string());
-    let people_url = std::env::var("PEOPLE_API_URL").unwrap_or_else(|_| "https://people.pinepods.online".to_string());
+    let api_url = crate::config::search_api_url();
+    let people_url = crate::config::people_api_url();
     
     // Build proxy URL based on reverse proxy setting
     let proxy_url = if reverse_proxy == "True" {
@@ -549,6 +564,8 @@ pub async fn get_config(
         proxy_protocol,
         reverse_proxy,
         people_url,
+        search_enabled: state.config.api.search_enabled,
+        people_enabled: state.config.api.people_enabled,
     }))
 }
 
@@ -693,21 +710,9 @@ pub async fn verify_mfa_and_get_key(
     };
 
     // Verify MFA code - matches existing verify_mfa function EXACTLY
-    use totp_rs::{Algorithm, Secret, TOTP};
-    
-    let totp = TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1, 
-        30,
-        Secret::Encoded(mfa_secret.clone()).to_bytes()
-            .map_err(|e| AppError::internal(&format!("Invalid MFA secret format: {}", e)))?,
-        Some("Pinepods".to_string()), // Matches existing function exactly
-        "login".to_string(),          // Matches existing function exactly
-    ).map_err(|e| AppError::internal(&format!("TOTP creation failed: {}", e)))?;
+    let totp = crate::database::build_totp(&mfa_secret, "login")?;
 
-    let verified = totp.check_current(&request.mfa_code)
-        .map_err(|e| AppError::internal(&format!("TOTP verification failed: {}", e)))?;
+    let verified = totp.check_current(&request.mfa_code).is_some();
 
     if verified {
         // MFA verification successful - now safe to return API key
@@ -802,6 +807,10 @@ pub async fn setup_time_info(
         return Err(AppError::forbidden("You are not authorized to access these user details"));
     }
     
+    if data.timezone.parse::<chrono_tz::Tz>().is_err() {
+        return Err(AppError::bad_request("Invalid timezone"));
+    }
+
     let success = state.db_pool.setup_timezone_info(
         data.user_id,
         &data.timezone,
@@ -1015,9 +1024,9 @@ async fn process_opml_import(
         
         // Try to get podcast values and add podcast with robust error handling
         match get_podcast_values_from_url(podcast_url, &db_pool).await {
-            Ok(mut podcast_values) => {
+            Ok((mut podcast_values, feed_body)) => {
                 podcast_values.user_id = import_request.user_id;
-                match db_pool.add_podcast(&podcast_values, 0, None, None).await {
+                match db_pool.add_podcast_with_feed(&podcast_values, 0, None, None, Some(&feed_body), crate::services::sync::SyncOrigin::Pinepods).await {
                     Ok(_) => {
                         tracing::info!("✅ Successfully imported podcast: {}", podcast_url);
                     }
@@ -1049,12 +1058,13 @@ async fn process_opml_import(
 }
 
 // Get podcast values from URL - simplified version of Python get_podcast_values
-async fn get_podcast_values_from_url(url: &str, db_pool: &crate::database::DatabasePool) -> Result<crate::handlers::podcasts::PodcastValues, AppError> {
+/// Also returns the fetched feed body, so the import reuses it for the episodes.
+async fn get_podcast_values_from_url(url: &str, db_pool: &crate::database::DatabasePool) -> Result<(crate::handlers::podcasts::PodcastValues, String), AppError> {
     // Use the same feed-rs based parsing that manual add uses (which works correctly)
     // This avoids the ampersand truncation issue in the custom quick_xml parser
     
     // Use the working get_podcast_values function that manual add uses
-    let podcast_values_map = db_pool.get_podcast_values(url, 0, None, None).await
+    let (podcast_values_map, feed_body) = db_pool.get_podcast_values_with_body(url, 0, None, None).await
         .map_err(|e| AppError::internal(&format!("Failed to parse podcast feed: {}", e)))?;
     
     debug!("🎙️  Parsed podcast: title='{}', author='{}', description_len={}", 
@@ -1067,7 +1077,7 @@ async fn get_podcast_values_from_url(url: &str, db_pool: &crate::database::Datab
         serde_json::from_str(podcast_values_map.get("categories").unwrap_or(&"{}".to_string()))
         .unwrap_or_default();
     
-    Ok(crate::handlers::podcasts::PodcastValues {
+    Ok((crate::handlers::podcasts::PodcastValues {
         pod_title: podcast_values_map.get("podcastname").unwrap_or(&"Unknown Podcast".to_string()).clone(),
         pod_artwork: podcast_values_map.get("artworkurl").unwrap_or(&"".to_string()).clone(),
         pod_author: podcast_values_map.get("author").unwrap_or(&"Unknown Author".to_string()).clone(),
@@ -1078,7 +1088,7 @@ async fn get_podcast_values_from_url(url: &str, db_pool: &crate::database::Datab
         pod_website: podcast_values_map.get("websiteurl").unwrap_or(&"".to_string()).clone(),
         pod_explicit: podcast_values_map.get("explicit").unwrap_or(&"False".to_string()) == "True",
         user_id: 0, // Will be set by the caller
-    })
+    }, feed_body))
 }
 
 // OIDC Authentication Flow Endpoints
@@ -1090,6 +1100,7 @@ pub struct StoreStateRequest {
     pub client_id: String,
     pub origin_url: Option<String>, // URL user was on when they clicked OIDC login
     pub code_verifier: Option<String>, // PKCE code verifier for token exchange
+    pub redirect_uri: Option<String>, // Exact redirect_uri sent in the authorize request
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1097,6 +1108,8 @@ struct StoredOidcState {
     client_id: String,
     origin_url: Option<String>,
     code_verifier: Option<String>, // PKCE code verifier
+    #[serde(default)]
+    redirect_uri: Option<String>,
 }
 
 #[utoipa::path(
@@ -1116,10 +1129,17 @@ pub async fn store_oidc_state(
     // Store state in Redis with 10-minute expiration
     let state_key = format!("oidc_state:{}", request.state);
     
+    let redirect_uri = match request.redirect_uri.as_deref() {
+        Some(uri) => Some(crate::services::oidc::validate_redirect_uri(uri)
+            .ok_or_else(|| AppError::bad_request("redirect_uri must be an http(s) URL ending in /api/auth/callback"))?),
+        None => None,
+    };
+
     let stored_state = StoredOidcState {
         client_id: request.client_id,
         origin_url: request.origin_url,
         code_verifier: request.code_verifier,
+        redirect_uri,
     };
     
     let state_json = serde_json::to_string(&stored_state)
@@ -1129,6 +1149,39 @@ pub async fn store_oidc_state(
         .map_err(|e| AppError::internal(&format!("Failed to store OIDC state: {}", e)))?;
     
     Ok(Json(serde_json::json!({ "status": "success" })))
+}
+
+const MOBILE_OIDC_CALLBACK: &str = "pinepods://auth/callback";
+
+/// Hosts this server answers on: the callback request's own host, plus the configured public URLs.
+fn oidc_allowed_hosts(headers: &HeaderMap) -> Vec<String> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let from_headers = [header("host"), header("x-forwarded-host").and_then(|h| h.split(',').next().map(|h| h.trim().to_string()))]
+        .into_iter()
+        .flatten()
+        .map(|h| format!("http://{h}"));
+    let from_env = ["SERVER_URL", crate::handlers::sync_settings::PUBLIC_URL_ENV]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok());
+    from_headers
+        .chain(from_env)
+        .filter_map(|u| url::Url::parse(u.trim()).ok()?.host_str().map(str::to_ascii_lowercase))
+        .collect()
+}
+
+/// Where the OIDC callback may send the browser: the mobile app's deep link, or the origin of a
+/// web URL on one of `allowed_hosts`. `None` for anything else, so a login started with someone
+/// else's origin can't hand them the key.
+fn oidc_frontend_base(origin_url: &str, allowed_hosts: &[String]) -> Option<String> {
+    if origin_url == MOBILE_OIDC_CALLBACK || origin_url.strip_prefix(MOBILE_OIDC_CALLBACK).is_some_and(|rest| rest.starts_with('?')) {
+        return Some(origin_url.to_string());
+    }
+    let url = url::Url::parse(origin_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    allowed_hosts.contains(&host).then(|| url.origin().ascii_serialization())
 }
 
 // Helper function to create proper redirect URLs for both web and mobile
@@ -1147,6 +1200,16 @@ fn create_oidc_redirect_url(frontend_base: &str, params: &str) -> String {
         format!("{}/oauth/callback?{}", frontend_base, params)
     };
     redirect_url
+}
+
+// Exact membership for an OIDC role selector. Providers may return a single
+// string (for example `sub`) or an array of role strings.
+fn oidc_claim_has_role(claim: Option<&serde_json::Value>, role: &str) -> bool {
+    match claim {
+        Some(serde_json::Value::String(value)) => value == role,
+        Some(serde_json::Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(role)),
+        _ => false,
+    }
 }
 
 // Helper function to create appropriate response for mobile vs web
@@ -1262,15 +1325,15 @@ pub async fn oidc_callback(
     let state_param = query.state.ok_or_else(|| AppError::bad_request("Missing state parameter"))?;
 
     // Get client_id, origin_url, and code_verifier from state
-    let (client_id, stored_origin_url, code_verifier) = match state.redis_client.get_del(&format!("oidc_state:{}", state_param)).await {
+    let (client_id, stored_origin_url, code_verifier, stored_redirect_uri) = match state.redis_client.get_del(&format!("oidc_state:{}", state_param)).await {
         Ok(Some(state_json)) => {
             // Try to parse as new JSON format first
             if let Ok(stored_state) = serde_json::from_str::<StoredOidcState>(&state_json) {
                 tracing::info!("OIDC: Retrieved state for client_id={}", stored_state.client_id);
-                (stored_state.client_id, stored_state.origin_url, stored_state.code_verifier)
+                (stored_state.client_id, stored_state.origin_url, stored_state.code_verifier, stored_state.redirect_uri)
             } else {
                 // Fallback to old format (just client_id string) for backwards compatibility
-                (state_json, None, None)
+                (state_json, None, None, None)
             }
         },
         Ok(None) => {
@@ -1281,31 +1344,20 @@ pub async fn oidc_callback(
         }
     };
 
-    // Use stored origin URL if available, otherwise fall back to constructed URL
-    let frontend_base = if let Some(ref origin_url) = stored_origin_url {
-        // Check if this is a mobile deep link callback
-        if origin_url.starts_with("pinepods://auth/callback") {
-            // For mobile deep links, use the full URL directly - don't try to parse as HTTP
-            origin_url.clone()
-        } else {
-            // Extract just the base part (scheme + host + port) from the stored origin URL for web
-            // Simple string parsing to avoid adding url dependency
-            if let Some(protocol_end) = origin_url.find("://") {
-                let after_protocol = &origin_url[protocol_end + 3..];
-                if let Some(path_start) = after_protocol.find('/') {
-                    origin_url[..protocol_end + 3 + path_start].to_string()
-                } else {
-                    origin_url.clone()
-                }
-            } else {
-                origin_url.clone()
-            }
-        }
-    } else {
-        default_frontend_base.clone()
+    // The browser is sent here with the new API key, so only to this server or the mobile app.
+    let frontend_base = match stored_origin_url.as_deref() {
+        Some(origin_url) => oidc_frontend_base(origin_url, &oidc_allowed_hosts(&headers)).unwrap_or_else(|| {
+            tracing::warn!("OIDC: ignoring origin_url {:?}, which is not this server", origin_url);
+            default_frontend_base.clone()
+        }),
+        None => default_frontend_base.clone(),
     };
 
-    let registered_redirect_uri = format!("{}/api/auth/callback", base_url);
+    // The token request must repeat the authorize request's redirect_uri exactly (RFC 6749
+    // 4.1.3). Rebuilding it from request headers loses non-default ports behind some proxies, so
+    // use the client's own value and only derive one for clients that don't send it.
+    let registered_redirect_uri = stored_redirect_uri
+        .unwrap_or_else(|| format!("{}{}", base_url, crate::services::oidc::CALLBACK_PATH));
 
     // Get OIDC provider details - EXACT match to Python get_oidc_provider returning tuple
     let provider_tuple = match state.db_pool.get_oidc_provider(&client_id).await {
@@ -1442,17 +1494,14 @@ pub async fn oidc_callback(
 
     // Role verification - EXACT match to Python
     if let (Some(roles_claim), Some(user_role)) = (roles_claim.as_ref().filter(|s| !s.is_empty()), user_role.as_ref().filter(|s| !s.is_empty())) {
-        if let Some(roles) = userinfo_response.get(roles_claim).and_then(|v| v.as_array()) {
-            let has_user_role = roles.iter().any(|r| r.as_str() == Some(user_role));
-            let has_admin_role = admin_role.as_ref().map_or(false, |admin_role| {
-                roles.iter().any(|r| r.as_str() == Some(admin_role))
-            });
-            
-            if !has_user_role && !has_admin_role {
-                return Ok(create_oidc_response(&frontend_base, "error=no_access"));
-            }
-        } else {
+        let claim = userinfo_response.get(roles_claim);
+        if !matches!(claim, Some(serde_json::Value::String(_)) | Some(serde_json::Value::Array(_))) {
             return Ok(create_oidc_response(&frontend_base, "error=no_access&details=invalid_roles"));
+        }
+        let has_user_role = oidc_claim_has_role(claim, user_role);
+        let has_admin_role = admin_role.as_ref().is_some_and(|role| oidc_claim_has_role(claim, role));
+        if !has_user_role && !has_admin_role {
+            return Ok(create_oidc_response(&frontend_base, "error=no_access"));
         }
     }
 
@@ -1542,14 +1591,14 @@ pub async fn oidc_callback(
 
         // Update admin role - EXACT match to Python
         if let (Some(roles_claim), Some(admin_role)) = (roles_claim.as_ref().filter(|s| !s.is_empty()), admin_role.as_ref().filter(|s| !s.is_empty())) {
-            if let Some(roles) = userinfo_response.get(roles_claim).and_then(|v| v.as_array()) {
-                let is_admin = roles.iter().any(|r| r.as_str() == Some(admin_role));
+            if let Some(roles) = userinfo_response.get(roles_claim) {
+                let is_admin = oidc_claim_has_role(Some(roles), admin_role);
                 state.db_pool.set_isadmin(user_id, is_admin).await?;
             }
         }
 
         tracing::info!("OIDC: Login successful for existing user");
-        return Ok(create_oidc_response(&frontend_base, &format!("api_key={}", api_key)));
+        return Ok(create_oidc_response(&frontend_base, &format!("api_key={}&state={}", api_key, urlencoding::encode(&state_param))));
     } else {
         // Create new user - EXACT match to Python
         if username.is_none() {
@@ -1594,8 +1643,8 @@ pub async fn oidc_callback(
                 
                 // Set admin role for new user - EXACT match to Python
                 if let (Some(roles_claim), Some(admin_role)) = (roles_claim.as_ref().filter(|s| !s.is_empty()), admin_role.as_ref().filter(|s| !s.is_empty())) {
-                    if let Some(roles) = userinfo_response.get(roles_claim).and_then(|v| v.as_array()) {
-                        let is_admin = roles.iter().any(|r| r.as_str() == Some(admin_role));
+                    if let Some(roles) = userinfo_response.get(roles_claim) {
+                        let is_admin = oidc_claim_has_role(Some(roles), admin_role);
                         state.db_pool.set_isadmin(user_id, is_admin).await?;
                     }
                 }
@@ -1613,7 +1662,7 @@ pub async fn oidc_callback(
 
     // Success - handle both web and mobile redirects
     tracing::info!("OIDC: Login successful for new user");
-    Ok(create_oidc_response(&frontend_base, &format!("api_key={}", api_key)))
+    Ok(create_oidc_response(&frontend_base, &format!("api_key={}&state={}", api_key, urlencoding::encode(&state_param))))
 }
 
 // Update user timezone
@@ -1649,6 +1698,10 @@ pub async fn update_timezone(
         return Err(AppError::forbidden("You are not authorized to update timezone for other users"));
     }
     
+    if data.timezone.parse::<chrono_tz::Tz>().is_err() {
+        return Err(AppError::bad_request("Invalid timezone"));
+    }
+
     let success = state.db_pool.update_user_timezone(data.user_id, &data.timezone).await?;
     
     if success {
@@ -1836,6 +1889,187 @@ pub async fn update_auto_complete_seconds(
     }
 }
 
+/// Where Add to queue puts an episode when the client doesn't choose.
+#[utoipa::path(
+    get,
+    path = "/get_queue_add_position/{user_id}",
+    tag = "auth",
+    summary = "Get the default Add to queue position",
+    params(("user_id" = i32, Path)),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::QueueAddPositionSetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn get_queue_add_position(
+    headers: HeaderMap,
+    Path(user_id): Path<i32>,
+    State(state): State<AppState>,
+) -> Result<Json<crate::models::QueueAddPositionSetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only view your own queue setting"));
+    }
+    let position = state.db_pool.get_queue_add_position(user_id).await?;
+    Ok(Json(crate::models::QueueAddPositionSetting { user_id, position }))
+}
+
+/// Set where Add to queue puts an episode when the client doesn't choose.
+#[utoipa::path(
+    put,
+    path = "/update_queue_add_position",
+    tag = "auth",
+    summary = "Set the default Add to queue position",
+    request_body = crate::models::QueueAddPositionSetting,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::QueueAddPositionSetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn update_queue_add_position(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(data): Json<crate::models::QueueAddPositionSetting>,
+) -> Result<Json<crate::models::QueueAddPositionSetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if data.user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only change your own queue setting"));
+    }
+    state.db_pool.set_queue_add_position(data.user_id, data.position).await?;
+    Ok(Json(data))
+}
+
+/// Which episode count the Podcasts page shows for each podcast.
+#[utoipa::path(
+    get,
+    path = "/get_podcast_count_display/{user_id}",
+    tag = "auth",
+    summary = "Get the Podcasts page episode count setting",
+    params(("user_id" = i32, Path)),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::PodcastCountDisplaySetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn get_podcast_count_display(
+    headers: HeaderMap,
+    Path(user_id): Path<i32>,
+    State(state): State<AppState>,
+) -> Result<Json<crate::models::PodcastCountDisplaySetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only view your own settings"));
+    }
+    let display = state.db_pool.get_podcast_count_display(user_id).await?;
+    Ok(Json(crate::models::PodcastCountDisplaySetting { user_id, display }))
+}
+
+/// Set which episode count the Podcasts page shows: total or unplayed.
+#[utoipa::path(
+    put,
+    path = "/update_podcast_count_display",
+    tag = "auth",
+    summary = "Set the Podcasts page episode count setting",
+    request_body = crate::models::PodcastCountDisplaySetting,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::PodcastCountDisplaySetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn update_podcast_count_display(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(data): Json<crate::models::PodcastCountDisplaySetting>,
+) -> Result<Json<crate::models::PodcastCountDisplaySetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if data.user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only change your own settings"));
+    }
+    state.db_pool.set_podcast_count_display(data.user_id, data.display).await?;
+    Ok(Json(data))
+}
+
+/// Whether a podcast the user subscribes to starts with auto-queue on (#648).
+#[utoipa::path(
+    get,
+    path = "/get_auto_queue_new_podcasts/{user_id}",
+    tag = "auth",
+    summary = "Get the auto-queue default for new subscriptions",
+    params(("user_id" = i32, Path)),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::AutoQueueNewPodcastsSetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn get_auto_queue_new_podcasts(
+    headers: HeaderMap,
+    Path(user_id): Path<i32>,
+    State(state): State<AppState>,
+) -> Result<Json<crate::models::AutoQueueNewPodcastsSetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only view your own auto-queue setting"));
+    }
+    let enabled = state.db_pool.get_auto_queue_new_podcasts(user_id).await?;
+    Ok(Json(crate::models::AutoQueueNewPodcastsSetting { user_id, enabled }))
+}
+
+/// Set whether a podcast the user subscribes to starts with auto-queue on. Podcasts the user
+/// already has keep their own setting.
+#[utoipa::path(
+    put,
+    path = "/update_auto_queue_new_podcasts",
+    tag = "auth",
+    summary = "Set the auto-queue default for new subscriptions",
+    request_body = crate::models::AutoQueueNewPodcastsSetting,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = crate::models::AutoQueueNewPodcastsSetting),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's setting"),
+    ),
+)]
+pub async fn update_auto_queue_new_podcasts(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(data): Json<crate::models::AutoQueueNewPodcastsSetting>,
+) -> Result<Json<crate::models::AutoQueueNewPodcastsSetting>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::forbidden("Your API key is either invalid or does not have correct permission"));
+    }
+    if data.user_id != state.db_pool.get_user_id_from_api_key(&api_key).await? {
+        return Err(AppError::forbidden("You can only change your own auto-queue setting"));
+    }
+    state.db_pool.set_auto_queue_new_podcasts(data.user_id, data.enabled).await?;
+    Ok(Json(data))
+}
+
 // Password reset endpoint - Always returns success for security (prevents username enumeration)
 #[utoipa::path(
     post,
@@ -1957,7 +2191,7 @@ fn construct_base_url_from_request(headers: &HeaderMap) -> Result<String, AppErr
 
     let mut base_url = format!("{}://{}", scheme, host);
     
-    tracing::info!("OIDC Debug - Headers: Host={}, X-Forwarded-Proto={:?}, X-Forwarded-Host={:?}, X-Forwarded-Port={:?}, constructed base_url={}", 
+    tracing::debug!("OIDC Debug - Headers: Host={}, X-Forwarded-Proto={:?}, X-Forwarded-Host={:?}, X-Forwarded-Port={:?}, constructed base_url={}", 
         host, 
         headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()),
         headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()),
@@ -1971,4 +2205,71 @@ fn construct_base_url_from_request(headers: &HeaderMap) -> Result<String, AppErr
     }
 
     Ok(base_url)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_scalar_role_claims_require_exact_matching() {
+        let subject = serde_json::json!("owner-subject");
+        assert!(oidc_claim_has_role(Some(&subject), "owner-subject"));
+        for role in ["owner", "Owner-subject", "owner-subject ", "other-subject"] {
+            assert!(!oidc_claim_has_role(Some(&subject), role));
+        }
+    }
+
+    #[test]
+    fn oidc_array_role_claims_keep_exact_membership() {
+        let roles = serde_json::json!(["listener", "admin", 123, null]);
+        assert!(oidc_claim_has_role(Some(&roles), "listener"));
+        assert!(oidc_claim_has_role(Some(&roles), "admin"));
+        assert!(!oidc_claim_has_role(Some(&roles), "123"));
+        assert!(!oidc_claim_has_role(Some(&roles), "missing"));
+    }
+
+    #[test]
+    fn oidc_missing_or_malformed_role_claims_deny_access() {
+        assert!(!oidc_claim_has_role(None, "admin"));
+        for claim in [serde_json::json!(null), serde_json::json!(true), serde_json::json!(123), serde_json::json!({"admin": true}), serde_json::json!([])] {
+            assert!(!oidc_claim_has_role(Some(&claim), "admin"));
+        }
+    }
+
+    fn hosts(h: &[&str]) -> Vec<String> {
+        h.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn oidc_redirects_only_to_this_server_or_the_mobile_app() {
+        let allowed = hosts(&["pods.example.com"]);
+        assert_eq!(oidc_frontend_base("https://pods.example.com", &allowed).as_deref(), Some("https://pods.example.com"));
+        assert_eq!(oidc_frontend_base("https://Pods.Example.com:8443/login?x=1", &allowed).as_deref(), Some("https://pods.example.com:8443"));
+        assert_eq!(oidc_frontend_base("pinepods://auth/callback", &allowed).as_deref(), Some("pinepods://auth/callback"));
+        assert_eq!(oidc_frontend_base("pinepods://auth/callback?server=x", &allowed).as_deref(), Some("pinepods://auth/callback?server=x"));
+
+        for hostile in [
+            "https://attacker.example",
+            "https://pods.example.com.attacker.example",
+            "https://pods.example.com@attacker.example",
+            "//attacker.example",
+            "attacker.example",
+            "javascript:alert(1)",
+            "pinepods://auth/callbackevil",
+            "",
+        ] {
+            assert_eq!(oidc_frontend_base(hostile, &allowed), None, "{hostile}");
+        }
+    }
+
+    #[test]
+    fn oidc_allowed_hosts_come_from_the_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "pinepods:8040".parse().unwrap());
+        headers.insert("x-forwarded-host", "Pods.Example.com, proxy.internal".parse().unwrap());
+        let allowed = oidc_allowed_hosts(&headers);
+        assert!(allowed.contains(&"pinepods".to_string()));
+        assert!(allowed.contains(&"pods.example.com".to_string()));
+        assert!(!allowed.contains(&"proxy.internal".to_string()));
+    }
 }

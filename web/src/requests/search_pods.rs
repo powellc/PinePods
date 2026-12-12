@@ -258,12 +258,29 @@ pub async fn call_get_podcast_info(
                 )))
             }
         }
+    } else if response.status() == 503 {
+        // The server couldn't reach the search service; its message says which and why.
+        let detail = response.text().await.unwrap_or_default();
+        web_sys::console::log_1(&JsValue::from_str(&format!("Search service unavailable: {}", detail)));
+        Err(anyhow::Error::new(SearchUnavailable))
     } else {
         let error_msg = format!("Failed to fetch podcast info: {}", response.status_text());
         web_sys::console::log_1(&JsValue::from_str(&error_msg));
         Err(anyhow::Error::msg(error_msg))
     }
 }
+
+/// The server answered that the search service can't be reached.
+#[derive(Debug)]
+pub struct SearchUnavailable;
+
+impl std::fmt::Display for SearchUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the search service isn't reachable")
+    }
+}
+
+impl std::error::Error for SearchUnavailable {}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[allow(non_snake_case)]
@@ -333,60 +350,6 @@ pub async fn call_get_person_info(
     } else {
         Err(anyhow::Error::msg(format!(
             "Failed to fetch person info: {}",
-            response.status_text()
-        )))
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct PodPeoplePodcast {
-    pub podcastid: i32,
-    pub podcastname: String,
-    pub feedurl: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PodPeopleResponse {
-    pub success: bool,
-    pub podcasts: Vec<PodPeoplePodcast>,
-}
-
-// New function to call podpeople API
-#[allow(dead_code)]
-pub async fn call_get_podpeople_podcasts(
-    hostname: &String,
-    api_url: &Option<String>,
-    api_key: &str,
-) -> Result<PodPeopleResponse, anyhow::Error> {
-    let url = if let Some(base_url) = api_url {
-        format!(
-            "{}/api/data/podpeople/host_podcasts?hostname={}",
-            base_url, hostname
-        )
-    } else {
-        return Err(anyhow::Error::msg("API URL is not provided"));
-    };
-
-    let response = Request::get(&url)
-        .header("Content-Type", "application/json")
-        .header("Api-Key", api_key)
-        .send()
-        .await
-        .map_err(|err| anyhow::Error::new(err))?;
-
-    if response.ok() {
-        let response_text = response
-            .text()
-            .await
-            .map_err(|err| anyhow::Error::new(err))?;
-
-        web_sys::console::log_1(&JsValue::from_str(&response_text));
-
-        let podpeople_results: PodPeopleResponse = serde_json::from_str(&response_text)?;
-        Ok(podpeople_results)
-    } else {
-        Err(anyhow::Error::msg(format!(
-            "Failed to fetch podpeople podcasts: {}",
             response.status_text()
         )))
     }
@@ -828,11 +791,9 @@ pub async fn call_youtube_search(
 
         Ok(search_results)
     } else {
-        let error_text = response.status_text();
-        Err(Error::msg(format!(
-            "Error searching YouTube. Server response: {}",
-            error_text
-        )))
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(Error::msg(crate::requests::pod_req::server_error_text(status, &body)))
     }
 }
 
@@ -904,4 +865,58 @@ pub async fn call_youtube_channel_details(
             error_text
         )))
     }
+}
+
+// Inside transcripts
+
+/// A place in a transcript where the search terms were said.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct TranscriptMoment {
+    /// Seconds into the episode; None for transcripts without timings.
+    pub start: Option<f64>,
+    pub text: String,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct TranscriptHit {
+    pub episode: Episode,
+    /// `generated` or `feed`.
+    pub source: String,
+    pub mentions: usize,
+    pub moments: Vec<TranscriptMoment>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct TranscriptSearchPage {
+    pub results: Vec<TranscriptHit>,
+    pub total: i64,
+    pub terms: Vec<String>,
+    pub searchable_episodes: i64,
+}
+
+pub async fn call_search_transcripts(
+    server_name: &str,
+    api_key: &str,
+    query: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<TranscriptSearchPage, Error> {
+    let url = format!(
+        "{}/api/data/transcripts/search?q={}&limit={}&offset={}",
+        server_name,
+        urlencoding::encode(query),
+        limit,
+        offset
+    );
+    let response = Request::get(&url).header("Api-Key", api_key).send().await?;
+    if !response.ok() {
+        return Err(anyhow::Error::msg(format!(
+            "Failed to search transcripts: {}",
+            response.status_text()
+        )));
+    }
+    response
+        .json::<TranscriptSearchPage>()
+        .await
+        .map_err(|e| anyhow::Error::msg(format!("Deserialization failed: {}", e)))
 }
