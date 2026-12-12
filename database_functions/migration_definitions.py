@@ -8951,7 +8951,7 @@ def migration_119_user_auto_queue_new_podcasts(conn, db_type: str) -> None:
         cursor.close()
 
 
-@register_migration("119", "create_user_notification_preferences", "Create UserNotificationPreferences table for per-user notification category toggles", requires=["011"], sqlite=True)
+@register_migration("120", "create_user_notification_preferences", "Create UserNotificationPreferences table for per-user notification category toggles", requires=["011"], sqlite=True)
 def create_user_notification_preferences(conn, db_type: str) -> None:
     """Per-user notification category toggles (#playback notifications).
 
@@ -8963,7 +8963,7 @@ def create_user_notification_preferences(conn, db_type: str) -> None:
 
     A missing row means "both enabled", so existing users need no backfill and
     installs that never touch the notification settings page keep working."""
-    logger.info("Starting migration 119: create UserNotificationPreferences")
+    logger.info("Starting migration 120: create UserNotificationPreferences")
     cursor = conn.cursor()
 
     try:
