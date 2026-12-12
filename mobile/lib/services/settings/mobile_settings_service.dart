@@ -5,6 +5,7 @@
 import 'dart:math';
 
 import 'package:pinepods_mobile/core/environment.dart';
+import 'package:pinepods_mobile/core/extensions.dart';
 import 'package:pinepods_mobile/entities/app_settings.dart';
 import 'package:pinepods_mobile/services/settings/settings_service.dart';
 import 'package:rxdart/rxdart.dart';
@@ -25,6 +26,7 @@ class MobileSettingsService extends SettingsService {
       _instance = MobileSettingsService._create();
 
       _sharedPreferences = await SharedPreferences.getInstance();
+      HttpsUpgrade.setServer(_sharedPreferences.getString('pinepods_server'));
     }
 
     return _instance;
@@ -49,6 +51,7 @@ class MobileSettingsService extends SettingsService {
     } else {
       _sharedPreferences.setString('pinepods_server', value);
     }
+    HttpsUpgrade.setServer(value);
     settingsNotifier.sink.add('pinepods_server');
   }
 
@@ -280,9 +283,9 @@ class MobileSettingsService extends SettingsService {
   List<String> get bottomBarOrder {
     final orderString = _sharedPreferences.getString('bottom_bar_order');
     if (orderString != null) {
-      return orderString.split(',');
+      return normalizeBottomBarOrder(orderString.split(','));
     }
-    return ['Home', 'Feed', 'Saved', 'Podcasts', 'Downloads', 'History', 'Playlists', 'Search'];
+    return defaultBottomBarOrder;
   }
 
   @override
@@ -310,6 +313,15 @@ class MobileSettingsService extends SettingsService {
   }
 
   @override
+  bool get pinepodsUseGravatar => _sharedPreferences.getBool('pinepods_use_gravatar') ?? false;
+
+  @override
+  set pinepodsUseGravatar(bool value) {
+    _sharedPreferences.setBool('pinepods_use_gravatar', value);
+    settingsNotifier.sink.add('pinepods_use_gravatar');
+  }
+
+  @override
   int get autoDownloadQueueCount => _sharedPreferences.getInt('autoDownloadQueueCount') ?? 0;
 
   @override
@@ -325,6 +337,86 @@ class MobileSettingsService extends SettingsService {
   set mirrorServerDownloads(bool value) {
     _sharedPreferences.setBool('mirrorServerDownloads', value);
     settingsNotifier.sink.add('mirrorServerDownloads');
+  }
+
+  @override
+  int get deleteDownloadsAfterDays => _sharedPreferences.getInt('deleteDownloadsAfterDays') ?? 0;
+
+  @override
+  set deleteDownloadsAfterDays(int value) {
+    _sharedPreferences.setInt('deleteDownloadsAfterDays', value);
+    settingsNotifier.sink.add('deleteDownloadsAfterDays');
+  }
+
+  @override
+  String get playButtonStyle => _sharedPreferences.getString('playButtonStyle') ?? 'ring';
+
+  @override
+  set playButtonStyle(String value) {
+    _sharedPreferences.setString('playButtonStyle', value);
+    settingsNotifier.sink.add('playButtonStyle');
+  }
+
+  @override
+  bool get artworkAccentColors => _sharedPreferences.getBool('artworkAccentColors') ?? true;
+
+  @override
+  set artworkAccentColors(bool value) {
+    _sharedPreferences.setBool('artworkAccentColors', value);
+    settingsNotifier.sink.add('artworkAccentColors');
+  }
+
+  @override
+  bool get autoPlayQueue => _sharedPreferences.getBool('autoPlayQueue') ?? true;
+
+  @override
+  set autoPlayQueue(bool value) {
+    _sharedPreferences.setBool('autoPlayQueue', value);
+    settingsNotifier.sink.add('autoPlayQueue');
+  }
+
+  @override
+  bool get pauseForInterruptions => _sharedPreferences.getBool('pauseForInterruptions') ?? true;
+
+  @override
+  set pauseForInterruptions(bool value) {
+    _sharedPreferences.setBool('pauseForInterruptions', value);
+    settingsNotifier.sink.add('pauseForInterruptions');
+  }
+
+  @override
+  bool get keepSleepTimer => _sharedPreferences.getBool('keepSleepTimer') ?? false;
+
+  @override
+  set keepSleepTimer(bool value) {
+    _sharedPreferences.setBool('keepSleepTimer', value);
+    settingsNotifier.sink.add('keepSleepTimer');
+  }
+
+  @override
+  String get sleepTimerWindow => _sharedPreferences.getString('sleepTimerWindow') ?? '';
+
+  @override
+  set sleepTimerWindow(String value) {
+    _sharedPreferences.setString('sleepTimerWindow', value);
+    settingsNotifier.sink.add('sleepTimerWindow');
+  }
+
+  @override
+  String get lastSleepTimer => _sharedPreferences.getString('lastSleepTimer') ?? '';
+
+  @override
+  set lastSleepTimer(String value) {
+    _sharedPreferences.setString('lastSleepTimer', value);
+  }
+
+  @override
+  String get language => _sharedPreferences.getString('language') ?? '';
+
+  @override
+  set language(String value) {
+    _sharedPreferences.setString('language', value);
+    settingsNotifier.sink.add('language');
   }
 
   @override

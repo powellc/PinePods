@@ -6,17 +6,14 @@
 // list, and a Detect-ads button. The whole block hides unless the server
 // reports the AI sidecar as available.
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/entities/pinepods_episode.dart';
-
-/// A single transcript cue parsed from the stored `segments` JSON.
-class _Cue {
-  final double start;
-  final double end;
-  final String text;
-  const _Cue({required this.start, required this.end, required this.text});
-}
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class EpisodeAiSection extends StatefulWidget {
   final PinepodsEpisode episode;
@@ -50,7 +47,8 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
   AiStatus _aiStatus = const AiStatus();
   StoredTranscript? _transcript;
   List<SkipSegment> _adSegments = const [];
-  List<_Cue> _cues = const [];
+  AdAudio? _adAudio;
+  List<TranscriptCue> _cues = const [];
   bool _busy = false; // guards Detect/Transcribe/review buttons
 
   @override
@@ -73,18 +71,19 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
       final results = await Future.wait([
         widget.pinepodsService.getEpisodeTranscript(
             widget.episode.episodeId, widget.userId),
-        widget.pinepodsService.getEpisodeSkipSegments(
+        widget.pinepodsService.getEpisodeSkipInfo(
             widget.episode.episodeId, widget.userId),
       ]);
       final transcript = results[0] as StoredTranscript?;
-      final segments = results[1] as List<SkipSegment>;
+      final info = results[1] as SkipInfo;
 
       if (mounted) {
         setState(() {
           _aiStatus = status;
           _transcript = transcript;
-          _adSegments = segments.where((s) => s.kind == 'ad').toList();
-          _cues = _parseCues(transcript?.segments);
+          _adSegments = info.segments.where((s) => s.kind == 'ad').toList();
+          _adAudio = info.adAudio;
+          _cues = transcript?.cues ?? const [];
           _loading = false;
         });
       }
@@ -97,38 +96,19 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
   // native player via the parent. Never caches a stale snapshot.
   Future<void> _reloadSegments() async {
     try {
-      final segments = await widget.pinepodsService
-          .getEpisodeSkipSegments(widget.episode.episodeId, widget.userId);
+      final info = await widget.pinepodsService
+          .getEpisodeSkipInfo(widget.episode.episodeId, widget.userId);
       if (mounted) {
-        setState(() => _adSegments = segments.where((s) => s.kind == 'ad').toList());
+        setState(() {
+          _adSegments = info.segments.where((s) => s.kind == 'ad').toList();
+          _adAudio = info.adAudio;
+        });
       }
       await widget.onSegmentsChanged();
     } catch (_) {}
   }
 
-  List<_Cue> _parseCues(String? segmentsJson) {
-    if (segmentsJson == null || segmentsJson.isEmpty) return const [];
-    try {
-      final raw = jsonDecode(segmentsJson);
-      if (raw is! List) return const [];
-      final cues = <_Cue>[];
-      for (final item in raw) {
-        if (item is! Map) continue;
-        final text = (item['text'] as String?)?.trim() ?? '';
-        if (text.isEmpty) continue;
-        cues.add(_Cue(
-          start: (item['start'] as num?)?.toDouble() ?? 0.0,
-          end: (item['end'] as num?)?.toDouble() ?? 0.0,
-          text: text,
-        ));
-      }
-      return cues;
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  bool _cueIsAd(_Cue cue) {
+  bool _cueIsAd(TranscriptCue cue) {
     for (final ad in _adSegments) {
       // Overlap test (matches the web player's ad highlight).
       if (cue.start < ad.endTime && cue.end > ad.startTime) return true;
@@ -154,15 +134,55 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
     );
   }
 
+  /// Many podcasts insert different ads every time an episode is fetched, so
+  /// ads found on a one-off copy can land at the wrong times in the copy that
+  /// gets played. When the episode isn't on the server, offer to download it
+  /// there first so detection and playback use the same copy.
   Future<void> _detectAds() async {
+    if (_busy) return;
+    if (!widget.episode.downloaded && _aiStatus.downloadsEnabled) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(L.of(context)!.not_downloaded_to_server),
+          content: Text(
+            L.of(context)!.not_downloaded_ads_explainer,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(L.of(context)!.cancel_button_label),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'stream'),
+              child: Text(L.of(context)!.detect_anyway),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, 'download'),
+              child: Text(L.of(context)!.download_first),
+            ),
+          ],
+        ),
+      );
+      if (choice == null) return;
+      await _startDetect(downloadFirst: choice == 'download');
+    } else {
+      await _startDetect(downloadFirst: false);
+    }
+  }
+
+  Future<void> _startDetect({required bool downloadFirst}) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      final ok = await widget.pinepodsService
-          .detectAds(widget.episode.episodeId, widget.userId, force: true);
-      _snack(ok
-          ? 'Ad detection queued — this can take a few minutes.'
-          : 'AI is unavailable right now.');
+      final ok = await widget.pinepodsService.detectAds(
+          widget.episode.episodeId, widget.userId,
+          force: true, downloadFirst: downloadFirst);
+      _snack(!ok
+          ? L.current.ai_unavailable
+          : downloadFirst
+              ? L.current.downloading_to_server_for_ads
+              : L.current.ad_detection_queued);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -175,8 +195,8 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
       final ok = await widget.pinepodsService
           .transcribeEpisode(widget.episode.episodeId, widget.userId, force: true);
       _snack(ok
-          ? 'Transcription queued — this can take a few minutes.'
-          : 'AI is unavailable right now.');
+          ? L.current.transcription_queued
+          : L.current.ai_unavailable);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -189,10 +209,10 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
       final ok = await widget.pinepodsService
           .adjustAdSegmentReview(ad.segmentId, widget.userId, status);
       if (ok) {
-        _snack(status == 'confirmed' ? 'Ad confirmed' : 'Ad kept');
+        _snack(status == 'confirmed' ? L.current.ad_confirmed : L.current.ad_kept);
         await _reloadSegments();
       } else {
-        _snack('Could not update ad');
+        _snack(L.current.could_not_update_ad);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -214,10 +234,10 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
       const SizedBox(height: 32),
       Row(
         children: [
-          Icon(Icons.auto_awesome, size: 20, color: theme.primaryColor),
+          Icon(PhosphorIconsRegular.sparkle, size: 20, color: theme.primaryColor),
           const SizedBox(width: 8),
           Text(
-            'AI Features',
+            L.of(context)!.ai_features_title,
             style: theme.textTheme.titleMedium!
                 .copyWith(fontWeight: FontWeight.bold),
           ),
@@ -234,25 +254,49 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
         if (_aiStatus.adRemovalReady)
           OutlinedButton.icon(
             onPressed: _busy ? null : _detectAds,
-            icon: const Icon(Icons.block, size: 18),
-            label: const Text('Detect ads'),
+            icon: const Icon(PhosphorIconsRegular.prohibit, size: 18),
+            label: Text(L.of(context)!.detect_ads),
+          ),
+        if (_transcript?.status == 'complete')
+          PopupMenuButton<String>(
+            tooltip: L.of(context)!.export_transcript,
+            onSelected: _exportTranscript,
+            itemBuilder: (context) => [
+              PopupMenuItem(value: 'srt', child: Text(L.of(context)!.export_srt)),
+              PopupMenuItem(value: 'vtt', child: Text(L.of(context)!.export_vtt)),
+              PopupMenuItem(value: 'txt', child: Text(L.of(context)!.export_txt)),
+            ],
+            child: IgnorePointer(
+              child: OutlinedButton.icon(
+                onPressed: () {},
+                icon: const Icon(PhosphorIconsRegular.export, size: 18),
+                label: Text(L.of(context)!.export_transcript),
+              ),
+            ),
           ),
         if (_aiStatus.transcriptionReady)
           OutlinedButton.icon(
             onPressed: _busy ? null : _transcribe,
-            icon: const Icon(Icons.record_voice_over, size: 18),
+            icon: const Icon(PhosphorIconsRegular.userSound, size: 18),
             label: Text(_transcript?.status == 'complete'
-                ? 'Re-transcribe'
-                : 'Transcribe'),
+                ? L.of(context)!.re_transcribe
+                : L.of(context)!.transcribe),
           ),
       ],
     ));
+
+    // How the ad times relate to the copy this user plays.
+    final accuracy = _adSegments.isEmpty ? null : _buildAdAccuracy(theme);
+    if (accuracy != null) {
+      children.add(const SizedBox(height: 12));
+      children.add(accuracy);
+    }
 
     // Detected-ads review list.
     if (_adSegments.isNotEmpty) {
       children.add(const SizedBox(height: 16));
       children.add(Text(
-        'Detected ads',
+        L.of(context)!.detected_ads,
         style: theme.textTheme.titleSmall!.copyWith(fontWeight: FontWeight.bold),
       ));
       for (final ad in _adSegments) {
@@ -267,13 +311,13 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
     } else if (_transcript?.status == 'running') {
       children.add(const SizedBox(height: 12));
       children.add(Row(
-        children: const [
-          SizedBox(
+        children: [
+          const SizedBox(
               width: 16,
               height: 16,
               child: CircularProgressIndicator(strokeWidth: 2)),
-          SizedBox(width: 8),
-          Text('Transcribing…'),
+          const SizedBox(width: 8),
+          Text(L.of(context)!.transcribing),
         ],
       ));
     }
@@ -281,6 +325,58 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: children,
+    );
+  }
+
+  Widget? _buildAdAccuracy(ThemeData theme) {
+    final String text;
+    final bool ok;
+    var offerDownload = false;
+    switch (_adAudio?.download) {
+      case 'match':
+        ok = true;
+        text = L.of(context)!.ads_match_server_download;
+      case 'mismatch':
+        ok = false;
+        text = L.of(context)!.ads_mismatch_server_download;
+      case 'none':
+        ok = false;
+        offerDownload = _aiStatus.downloadsEnabled;
+        text = L.of(context)!.ads_streaming_explainer;
+      default:
+        return null;
+    }
+    final color = ok ? Colors.green : Colors.orange;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border(left: BorderSide(color: color, width: 3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(ok ? PhosphorIconsRegular.checkCircle : PhosphorIconsRegular.warning,
+                  size: 18, color: color),
+              const SizedBox(width: 8),
+              Expanded(child: Text(text, style: theme.textTheme.bodySmall)),
+            ],
+          ),
+          if (offerDownload) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : () => _startDetect(downloadFirst: true),
+              icon: const Icon(PhosphorIconsRegular.cloudArrowDown, size: 18),
+              label: Text(L.of(context)!.download_to_server),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -303,23 +399,23 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
               borderRadius: BorderRadius.circular(10),
             ),
             child: Text(
-              skipping ? 'Skipping' : 'Kept',
+              skipping ? L.of(context)!.ad_skipping : L.of(context)!.ad_kept_label,
               style: theme.textTheme.bodySmall!.copyWith(
                 color: skipping ? Colors.green[700] : Colors.grey[700],
               ),
             ),
           ),
           IconButton(
-            tooltip: 'Confirm ad (skip)',
+            tooltip: L.of(context)!.confirm_ad_skip,
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.check, size: 20),
+            icon: const Icon(PhosphorIconsRegular.check, size: 20),
             color: Colors.green,
             onPressed: _busy ? null : () => _review(ad, 'confirmed'),
           ),
           IconButton(
-            tooltip: 'Keep (do not skip)',
+            tooltip: L.of(context)!.keep_ad_no_skip,
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.close, size: 20),
+            icon: const Icon(PhosphorIconsRegular.x, size: 20),
             color: Colors.red,
             onPressed: _busy ? null : () => _review(ad, 'rejected'),
           ),
@@ -328,11 +424,32 @@ class _EpisodeAiSectionState extends State<EpisodeAiSection> {
     );
   }
 
+  /// Save the transcript as a file through the system share sheet.
+  Future<void> _exportTranscript(String format) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final box = context.findRenderObject() as RenderBox?;
+    try {
+      final body = await widget.pinepodsService
+          .exportEpisodeTranscript(widget.episode.episodeId, widget.userId, format);
+      final title = widget.episode.episodeTitle.replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F]'), '_').trim();
+      final name = '${title.isEmpty ? 'episode-${widget.episode.episodeId}' : title} - transcript.$format';
+      final file = File('${(await getTemporaryDirectory()).path}/$name');
+      await file.writeAsString(body);
+      await SharePlus.instance.share(ShareParams(
+        files: [XFile(file.path, mimeType: format == 'vtt' ? 'text/vtt' : 'text/plain')],
+        subject: name,
+        sharePositionOrigin: box == null ? null : box.localToGlobal(Offset.zero) & box.size,
+      ));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(L.current.could_not_export_transcript(e.toString()))));
+    }
+  }
+
   Widget _buildTranscript(ThemeData theme) {
     return ExpansionTile(
       tilePadding: EdgeInsets.zero,
       title: Text(
-        'Transcript',
+        L.of(context)!.transcript_label,
         style: theme.textTheme.titleSmall!.copyWith(fontWeight: FontWeight.bold),
       ),
       children: _cues.map((cue) {

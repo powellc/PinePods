@@ -13,6 +13,9 @@ import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:pinepods_mobile/ui/utils/position_utils.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
 import 'package:provider/provider.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/ui/widgets/soft_ui.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class PinepodsQueue extends StatefulWidget {
   const PinepodsQueue({Key? key}) : super(key: key);
@@ -28,10 +31,6 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
   final PinepodsService _pinepodsService = PinepodsService();
   // Use global audio service instead of creating local instance
   int? _contextMenuEpisodeIndex;
-  
-  // Auto-scroll related variables
-  bool _isDragging = false;
-  bool _isAutoScrolling = false;
 
   @override
   void initState() {
@@ -55,7 +54,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
           settings.pinepodsApiKey == null || 
           settings.pinepodsUserId == null) {
         setState(() {
-          _errorMessage = 'Not connected to PinePods server. Please login first.';
+          _errorMessage = L.of(context)!.not_connected_please_login;
           _isLoading = false;
         });
         return;
@@ -84,7 +83,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
       await LocalDownloadUtils.loadLocalDownloadStatuses(context, enrichedEpisodes);
     } catch (e) {
       setState(() {
-        _errorMessage = 'Failed to load queued episodes: ${e.toString()}';
+        _errorMessage = L.of(context)!.failed_to_load_queue_error(e.toString());
         _isLoading = false;
       });
     }
@@ -132,7 +131,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
       final userId = settings.pinepodsUserId;
 
       if (userId == null) {
-        _showSnackBar('Not logged in', Colors.red);
+        _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
         // Reload to restore original order if API call fails
         await _loadQueuedEpisodes();
         return;
@@ -142,14 +141,14 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
       final success = await _pinepodsService.reorderQueue(userId, reorderItems);
 
       if (!success) {
-        _showSnackBar('Failed to update queue order', Colors.red);
+        _showSnackBar(L.current.failed_to_update_queue_order, Colors.red);
         // Reload to restore original order if API call fails
         await _loadQueuedEpisodes();
       } else {
         _syncQueueDownloads();
       }
     } catch (e) {
-      _showSnackBar('Error updating queue order: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_queue_order(e.toString()), Colors.red);
       // Reload to restore original order if API call fails
       await _loadQueuedEpisodes();
     }
@@ -159,8 +158,8 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     
     if (_audioService == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Audio service not available'),
+        SnackBar(
+          content: Text(L.of(context)!.audio_service_not_available),
           backgroundColor: Colors.red,
         ),
       );
@@ -175,7 +174,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to play episode: ${e.toString()}'),
+          content: Text(L.current.failed_to_play_episode(e.toString())),
           backgroundColor: Colors.red,
           duration: const Duration(seconds: 3),
         ),
@@ -251,9 +250,9 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final success = await LocalDownloadUtils.localDownloadEpisode(context, episode);
     
     if (success) {
-      LocalDownloadUtils.showSnackBar(context, 'Episode download started', Colors.green);
+      LocalDownloadUtils.showSnackBar(context, L.current.episode_download_started, Colors.green);
     } else {
-      LocalDownloadUtils.showSnackBar(context, 'Failed to start download', Colors.red);
+      LocalDownloadUtils.showSnackBar(context, L.current.failed_to_start_download, Colors.red);
     }
   }
   
@@ -265,11 +264,11 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     if (deletedCount > 0) {
       LocalDownloadUtils.showSnackBar(
         context, 
-        'Deleted $deletedCount local download${deletedCount > 1 ? 's' : ''}', 
+        L.current.deleted_local_downloads(deletedCount), 
         Colors.orange
       );
     } else {
-      LocalDownloadUtils.showSnackBar(context, 'Local download not found', Colors.red);
+      LocalDownloadUtils.showSnackBar(context, L.current.local_download_not_found, Colors.red);
     }
   }
 
@@ -286,7 +285,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -303,12 +302,12 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(_episodes[episodeIndex], saved: true);
         });
-        _showSnackBar('Episode saved!', Colors.green);
+        _showSnackBar(L.current.episode_saved, Colors.green);
       } else {
-        _showSnackBar('Failed to save episode', Colors.red);
+        _showSnackBar(L.current.failed_to_save_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error saving episode: $e', Colors.red);
+      _showSnackBar(L.current.error_saving_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -321,7 +320,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -338,12 +337,12 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(_episodes[episodeIndex], saved: false);
         });
-        _showSnackBar('Removed from saved episodes', Colors.orange);
+        _showSnackBar(L.current.removed_from_saved_episodes, Colors.orange);
       } else {
-        _showSnackBar('Failed to remove saved episode', Colors.red);
+        _showSnackBar(L.current.failed_to_remove_saved_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error removing saved episode: $e', Colors.red);
+      _showSnackBar(L.current.error_removing_saved_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -356,7 +355,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -373,12 +372,12 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(episode, downloaded: true);
         });
-        _showSnackBar('Episode download queued!', Colors.green);
+        _showSnackBar(L.current.episode_download_queued, Colors.green);
       } else {
-        _showSnackBar('Failed to queue download', Colors.red);
+        _showSnackBar(L.current.failed_to_queue_download, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error downloading episode: $e', Colors.red);
+      _showSnackBar(L.current.error_downloading_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -391,7 +390,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -408,12 +407,12 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(episode, downloaded: false);
         });
-        _showSnackBar('Episode deleted from server', Colors.orange);
+        _showSnackBar(L.current.episode_deleted_from_server, Colors.orange);
       } else {
-        _showSnackBar('Failed to delete episode', Colors.red);
+        _showSnackBar(L.current.failed_to_delete_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error deleting episode: $e', Colors.red);
+      _showSnackBar(L.current.error_deleting_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -426,7 +425,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -445,7 +444,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
           setState(() {
             _episodes.removeAt(episodeIndex);
           });
-          _showSnackBar('Removed from queue', Colors.orange);
+          _showSnackBar(L.current.removed_from_queue, Colors.orange);
           _syncQueueDownloads();
         }
       } else {
@@ -460,16 +459,16 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: true);
           });
-          _showSnackBar('Added to queue!', Colors.green);
+          _showSnackBar(L.current.added_to_queue_excl, Colors.green);
           _syncQueueDownloads();
         }
       }
 
       if (!success) {
-        _showSnackBar('Failed to update queue', Colors.red);
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating queue: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_queue(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -482,7 +481,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -500,7 +499,7 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, completed: false);
           });
-          _showSnackBar('Marked as incomplete', Colors.orange);
+          _showSnackBar(L.current.marked_as_incomplete, Colors.orange);
         }
       } else {
         success = await _pinepodsService.markEpisodeCompleted(
@@ -512,15 +511,15 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, completed: true);
           });
-          _showSnackBar('Marked as complete!', Colors.green);
+          _showSnackBar(L.current.marked_as_complete, Colors.green);
         }
       }
 
       if (!success) {
-        _showSnackBar('Failed to update completion status', Colors.red);
+        _showSnackBar(L.current.failed_to_update_completion, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating completion: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_completion(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -561,70 +560,8 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     );
   }
 
-  void _startAutoScroll(bool scrollUp) async {
-    if (_isAutoScrolling) return;
-    _isAutoScrolling = true;
-
-    while (_isDragging && _isAutoScrolling) {
-      // Find the nearest ScrollView controller
-      final ScrollController? scrollController = Scrollable.maybeOf(context)?.widget.controller;
-      
-      if (scrollController != null && scrollController.hasClients) {
-        final currentOffset = scrollController.offset;
-        final maxScrollExtent = scrollController.position.maxScrollExtent;
-        
-        if (scrollUp && currentOffset > 0) {
-          // Scroll up
-          final newOffset = (currentOffset - 8.0).clamp(0.0, maxScrollExtent);
-          scrollController.jumpTo(newOffset);
-        } else if (!scrollUp && currentOffset < maxScrollExtent) {
-          // Scroll down
-          final newOffset = (currentOffset + 8.0).clamp(0.0, maxScrollExtent);
-          scrollController.jumpTo(newOffset);
-        } else {
-          break; // Reached the edge
-        }
-      }
-
-      await Future.delayed(const Duration(milliseconds: 16));
-    }
-
-    _isAutoScrolling = false;
-  }
-
-  void _stopAutoScroll() {
-    _isAutoScrolling = false;
-  }
-
-  void _checkAutoScroll(double globalY) {
-    if (!_isDragging) return;
-
-    final MediaQueryData mediaQuery = MediaQuery.of(context);
-    final double screenHeight = mediaQuery.size.height;
-    final double topPadding = mediaQuery.padding.top;
-    final double bottomPadding = mediaQuery.padding.bottom;
-    
-    const double autoScrollThreshold = 80.0;
-    
-    if (globalY < topPadding + autoScrollThreshold) {
-      // Near top, scroll up
-      if (!_isAutoScrolling) {
-        _startAutoScroll(true);
-      }
-    } else if (globalY > screenHeight - bottomPadding - autoScrollThreshold) {
-      // Near bottom, scroll down
-      if (!_isAutoScrolling) {
-        _startAutoScroll(false);
-      }
-    } else {
-      // In the middle, stop auto-scrolling
-      _stopAutoScroll();
-    }
-  }
-
   @override
   void dispose() {
-    _stopAutoScroll();
     // Don't dispose global audio service - it should persist across pages
     super.dispose();
   }
@@ -633,80 +570,33 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
   Widget build(BuildContext context) {
     if (_isLoading) {
       return const SliverFillRemaining(
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 16),
-              Text('Loading queue...'),
-            ],
-          ),
-        ),
+        hasScrollBody: false,
+        child: Center(child: CircularProgressIndicator()),
       );
     }
 
     if (_errorMessage.isNotEmpty) {
       return SliverFillRemaining(
+        hasScrollBody: false,
         child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.error_outline,
-                  color: Theme.of(context).colorScheme.error,
-                  size: 48,
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  _errorMessage,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.error,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 16),
-                ElevatedButton(
-                  onPressed: _refresh,
-                  child: const Text('Retry'),
-                ),
-              ],
-            ),
+          child: SoftEmptyState(
+            icon: PhosphorIconsRegular.warningCircle,
+            title: L.of(context)!.couldnt_load_queue,
+            body: _errorMessage,
+            action: FilledButton.tonal(onPressed: _refresh, child: Text(L.of(context)!.retry)),
           ),
         ),
       );
     }
 
     if (_episodes.isEmpty) {
-      return const SliverFillRemaining(
+      return SliverFillRemaining(
+        hasScrollBody: false,
         child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.queue_music_outlined,
-                size: 64,
-                color: Colors.grey,
-              ),
-              SizedBox(height: 16),
-              Text(
-                'No queued episodes',
-                style: TextStyle(
-                  fontSize: 18,
-                  color: Colors.grey,
-                ),
-              ),
-              SizedBox(height: 8),
-              Text(
-                'Episodes you queue will appear here',
-                style: TextStyle(
-                  color: Colors.grey,
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ],
+          child: SoftEmptyState(
+            icon: PhosphorIconsRegular.queue,
+            title: L.of(context)!.queue_empty,
+            body: L.of(context)!.queue_empty_body,
           ),
         ),
       );
@@ -718,93 +608,53 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
   Widget _buildEpisodesList() {
     return SliverMainAxisGroup(
       slivers: [
-        // Header
         SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Queue',
-                  style: TextStyle(
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                Row(
-                  children: [
-                    Text(
-                      'Drag to reorder',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Colors.grey[600],
+          child: SoftSectionHeader(
+            title: L.of(context)!.queue,
+            count: _episodes.length,
+            trailing: [
+              IconButton(
+                tooltip: L.of(context)!.refresh,
+                icon: const Icon(PhosphorIconsRegular.arrowClockwise),
+                onPressed: _refresh,
+              ),
+            ],
+          ),
+        ),
+        // Lazily built; auto-scrolls when a dragged card nears an edge.
+        SliverReorderableList(
+          onReorder: _reorderEpisodes,
+          itemCount: _episodes.length,
+          proxyDecorator: (child, index, animation) => Material(
+            type: MaterialType.transparency,
+            child: child,
+          ),
+          itemBuilder: (context, index) {
+            final episode = _episodes[index];
+            return Padding(
+              key: ValueKey(episode.episodeId),
+              padding: const EdgeInsets.only(bottom: 4),
+              child: DraggableQueueEpisodeCard(
+                episode: episode,
+                index: index,
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => PinepodsEpisodeDetails(
+                        initialEpisode: episode,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    IconButton(
-                      icon: const Icon(Icons.refresh),
-                      onPressed: _refresh,
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
+                  );
+                },
+                onLongPress: () => _showContextMenu(index),
+                onPlayPressed: () => _playEpisode(episode),
+              ),
+            );
+          },
         ),
-        // Auto-scrolling reorderable episodes list wrapped with pointer detection
-        SliverToBoxAdapter(
-          child: Listener(
-            onPointerMove: (details) {
-              if (_isDragging) {
-                _checkAutoScroll(details.position.dy);
-              }
-            },
-            child: ReorderableListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              buildDefaultDragHandles: false,
-              onReorderStart: (index) {
-                setState(() {
-                  _isDragging = true;
-                });
-              },
-              onReorderEnd: (index) {
-                setState(() {
-                  _isDragging = false;
-                });
-                _stopAutoScroll();
-              },
-              onReorder: _reorderEpisodes,
-              itemCount: _episodes.length,
-              itemBuilder: (context, index) {
-                final episode = _episodes[index];
-                return Container(
-                  key: ValueKey(episode.episodeId),
-                  margin: const EdgeInsets.only(bottom: 4),
-                  child: DraggableQueueEpisodeCard(
-                    episode: episode,
-                    index: index,
-                    onTap: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => PinepodsEpisodeDetails(
-                            initialEpisode: episode,
-                          ),
-                        ),
-                      );
-                    },
-                    onLongPress: () => _showContextMenu(index),
-                    onPlayPressed: () => _playEpisode(episode),
-                  ),
-                );
-              },
-            ),
-          ),
-        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 12)),
       ],
     );
   }
 }
-

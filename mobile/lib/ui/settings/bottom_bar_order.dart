@@ -5,7 +5,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
+import 'package:pinepods_mobile/entities/app_settings.dart';
 import 'package:pinepods_mobile/l10n/L.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/ui/widgets/pinepods_bottom_nav.dart';
 
 /// A widget that allows users to reorder the bottom navigation bar items
 class BottomBarOrderWidget extends StatefulWidget {
@@ -29,7 +32,7 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Reorganize Bottom Bar'),
+        title: Text(L.of(context)!.reorganize_bottom_bar),
         actions: [
           TextButton(
             onPressed: () async {
@@ -38,9 +41,9 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
               
               // Show a brief confirmation
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Bottom bar order saved!'),
-                  duration: Duration(seconds: 1),
+                SnackBar(
+                  content: Text(L.of(context)!.bottom_bar_order_saved),
+                  duration: const Duration(seconds: 1),
                 ),
               );
               
@@ -52,7 +55,7 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
               }
             },
             child: Text(
-              'Save',
+              L.of(context)!.save,
               style: TextStyle(color: Theme.of(context).colorScheme.primary),
             ),
           ),
@@ -63,7 +66,7 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
           Padding(
             padding: const EdgeInsets.all(16.0),
             child: Text(
-              'Drag and drop to reorder the bottom navigation items. The first items will be easier to access.',
+              L.of(context)!.bottom_bar_order_description(bottomBarPinnedCount),
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: Theme.of(context).textTheme.bodySmall?.color,
               ),
@@ -80,14 +83,18 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
                   _currentOrder.insert(newIndex, item);
                 });
               },
-              children: _currentOrder.map((item) {
-                return ListTile(
-                  key: Key(item),
-                  leading: Icon(_getIconForItem(item)),
-                  title: Text(item),
-                  trailing: const Icon(Icons.drag_handle),
-                );
-              }).toList(),
+              children: [
+                for (var i = 0; i < _currentOrder.length; i++)
+                  ListTile(
+                    key: Key(_currentOrder[i]),
+                    leading: Icon(bottomNavIcon(_currentOrder[i])),
+                    title: Text(bottomNavLabel(context, _currentOrder[i])),
+                    subtitle: Text(
+                      i < bottomBarPinnedCount ? L.of(context)!.in_bottom_bar : L.of(context)!.under_more,
+                    ),
+                    trailing: const Icon(PhosphorIconsRegular.dotsSix),
+                  ),
+              ],
             ),
           ),
           Padding(
@@ -98,10 +105,10 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
                   child: ElevatedButton(
                     onPressed: () {
                       setState(() {
-                        _currentOrder = ['Home', 'Feed', 'Saved', 'Podcasts', 'Downloads', 'History', 'Playlists', 'Search'];
+                        _currentOrder = List.from(defaultBottomBarOrder);
                       });
                     },
-                    child: const Text('Reset to Default'),
+                    child: Text(L.of(context)!.reset_to_default),
                   ),
                 ),
               ],
@@ -110,19 +117,5 @@ class _BottomBarOrderWidgetState extends State<BottomBarOrderWidget> {
         ],
       ),
     );
-  }
-
-  IconData _getIconForItem(String item) {
-    switch (item) {
-      case 'Home': return Icons.home;
-      case 'Feed': return Icons.rss_feed;
-      case 'Saved': return Icons.bookmark;
-      case 'Podcasts': return Icons.podcasts;
-      case 'Downloads': return Icons.download;
-      case 'History': return Icons.history;
-      case 'Playlists': return Icons.playlist_play;
-      case 'Search': return Icons.search;
-      default: return Icons.home;
-    }
   }
 }

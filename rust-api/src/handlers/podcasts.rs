@@ -9,7 +9,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     error::AppError,
-    handlers::{extract_api_key, validate_api_key, check_user_access},
+    handlers::{
+        check_user_access, extract_api_key, require_episode_owner, require_valid_api_key,
+        validate_api_key,
+    },
     AppState,
 };
 
@@ -55,7 +58,7 @@ pub struct DownloadedEpisode {
     pub completed: bool,
     pub saved: bool,
     pub queued: bool,
-    pub downloaded: bool,  // Always true for downloaded episodes
+    pub downloaded: bool, // Always true for downloaded episodes
     pub is_youtube: bool,
     pub is_video: bool,
 }
@@ -72,6 +75,9 @@ pub struct PodcastDownloadSummary {
     pub podcastname: String,
     pub artworkurl: Option<String>,
     pub episode_count: i64,
+    /// Bytes on disk for this podcast's matching downloads (0 when sizes weren't recorded).
+    #[serde(default)]
+    pub total_size: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
@@ -113,6 +119,10 @@ pub struct PodcastEpisode {
     pub downloaded: bool,
     pub is_youtube: bool,
     pub is_video: bool,
+    /// With a search: 0 when every term is in the title, 1 when some are, 2 when it matched on
+    /// the description alone. Results come in this order. Absent without a search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_rank: Option<i32>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -138,10 +148,10 @@ pub struct FeedQueryParams {
 pub struct ListQueryParams {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
-    pub sort_by: Option<String>,    // "date" | "duration" | "title"
+    pub sort_by: Option<String>, // "date" | "duration" | "title" (downloads also: "downloaded")
     pub sort_order: Option<String>, // "asc" | "desc"
-    pub filter: Option<String>,     // "all" | "completed" | "in_progress"
-    pub search: Option<String>,     // free-text term, matched against title and podcast name
+    pub filter: Option<String>,  // "all" | "completed" | "in_progress" (downloads also: "unplayed")
+    pub search: Option<String>,  // free-text term, matched against title and podcast name
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
@@ -245,17 +255,24 @@ pub async fn return_episodes(
     }
 
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only return episodes of your own!"));
+        return Err(AppError::forbidden(
+            "You can only return episodes of your own!",
+        ));
     }
 
-    let limit  = params.limit.unwrap_or(50).min(200);
+    let limit = params.limit.unwrap_or(50).min(200);
     let offset = params.offset.unwrap_or(0).max(0);
     // Parse since; default to epoch so the SQL clause is always present without dynamic strings
-    let since = params.since.as_deref()
+    let since = params
+        .since
+        .as_deref()
         .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
         .unwrap_or(chrono::DateTime::UNIX_EPOCH.naive_utc());
 
-    let (episodes, total) = state.db_pool.return_episodes(user_id, limit, offset, since).await?;
+    let (episodes, total) = state
+        .db_pool
+        .return_episodes(user_id, limit, offset, since)
+        .await?;
 
     Ok(Json(EpisodesResponse { episodes, total }))
 }
@@ -279,7 +296,7 @@ pub async fn add_podcast(
     Json(request): Json<AddPodcastRequest>,
 ) -> Result<Json<PodcastStatusResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -288,48 +305,89 @@ pub async fn add_podcast(
 
     // Check authorization - users can only add podcasts for themselves (or web key / admin)
     if !check_user_access(&state, &api_key, request.podcast_values.user_id).await? {
-        return Err(AppError::forbidden("You can only add podcasts for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only add podcasts for yourself!",
+        ));
     }
 
     // Re-parse feed URL using backend feed-rs parsing instead of trusting frontend data
     let feed_url = &request.podcast_values.pod_feed_url;
     let user_id = request.podcast_values.user_id;
-    
+
     // Get properly parsed podcast values from feed-rs
-    let parsed_podcast_values = state.db_pool.get_podcast_values(feed_url, user_id, None, None).await?;
-    
+    // The body is handed to the episode import below so the feed is only downloaded once.
+    let (parsed_podcast_values, feed_body) = state
+        .db_pool
+        .get_podcast_values_with_body(feed_url, user_id, None, None)
+        .await?;
+
     // Convert to PodcastValues struct using backend-parsed data
     let backend_podcast_values = PodcastValues {
         user_id,
-        pod_title: parsed_podcast_values.get("podcastname").unwrap_or(&request.podcast_values.pod_title).clone(),
-        pod_artwork: parsed_podcast_values.get("artworkurl").unwrap_or(&"".to_string()).clone(),
-        pod_author: parsed_podcast_values.get("author").unwrap_or(&"".to_string()).clone(),
-        categories: serde_json::from_str(parsed_podcast_values.get("categories").unwrap_or(&"{}".to_string())).unwrap_or_default(),
-        pod_description: parsed_podcast_values.get("description").unwrap_or(&request.podcast_values.pod_description).clone(),
-        pod_episode_count: parsed_podcast_values.get("episodecount").unwrap_or(&"0".to_string()).parse().unwrap_or(0),
+        pod_title: parsed_podcast_values
+            .get("podcastname")
+            .unwrap_or(&request.podcast_values.pod_title)
+            .clone(),
+        pod_artwork: parsed_podcast_values
+            .get("artworkurl")
+            .unwrap_or(&"".to_string())
+            .clone(),
+        pod_author: parsed_podcast_values
+            .get("author")
+            .unwrap_or(&"".to_string())
+            .clone(),
+        categories: serde_json::from_str(
+            parsed_podcast_values
+                .get("categories")
+                .unwrap_or(&"{}".to_string()),
+        )
+        .unwrap_or_default(),
+        pod_description: parsed_podcast_values
+            .get("description")
+            .unwrap_or(&request.podcast_values.pod_description)
+            .clone(),
+        pod_episode_count: parsed_podcast_values
+            .get("episodecount")
+            .unwrap_or(&"0".to_string())
+            .parse()
+            .unwrap_or(0),
         pod_feed_url: feed_url.clone(),
-        pod_website: parsed_podcast_values.get("websiteurl").unwrap_or(&request.podcast_values.pod_website).clone(),
-        pod_explicit: parsed_podcast_values.get("explicit").unwrap_or(&"False".to_string()) == "True",
+        pod_website: parsed_podcast_values
+            .get("websiteurl")
+            .unwrap_or(&request.podcast_values.pod_website)
+            .clone(),
+        pod_explicit: parsed_podcast_values
+            .get("explicit")
+            .unwrap_or(&"False".to_string())
+            == "True",
     };
-    
+
     // Add podcast to database immediately (without episodes)
-    let podcast_id = state.db_pool.add_podcast_without_episodes(
-        &backend_podcast_values,
-        request.podcast_index_id.unwrap_or(0),
-        None, // username
-        None, // password
-    ).await?;
-    
+    let podcast_id = state
+        .db_pool
+        .add_podcast_without_episodes(
+            &backend_podcast_values,
+            request.podcast_index_id.unwrap_or(0),
+            None, // username
+            None, // password
+            crate::services::sync::SyncOrigin::Pinepods,
+        )
+        .await?;
+
     // Spawn background task to add episodes
-    let _task_id = state.task_spawner.spawn_add_podcast_episodes_task(
-        podcast_id,
-        backend_podcast_values.pod_feed_url.clone(),
-        backend_podcast_values.pod_artwork.clone(),
-        backend_podcast_values.user_id,
-        None, // username
-        None, // password
-    ).await?;
-    
+    let _task_id = state
+        .task_spawner
+        .spawn_add_podcast_episodes_task(
+            podcast_id,
+            backend_podcast_values.pod_feed_url.clone(),
+            backend_podcast_values.pod_artwork.clone(),
+            backend_podcast_values.user_id,
+            None, // username
+            None, // password
+            Some(feed_body),
+        )
+        .await?;
+
     Ok(Json(PodcastStatusResponse {
         success: true,
         podcast_id,
@@ -356,7 +414,7 @@ pub async fn remove_podcast(
     Json(request): Json<RemovePodcastRequest>,
 ) -> Result<Json<RemovePodcastResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -365,16 +423,22 @@ pub async fn remove_podcast(
 
     // Check authorization - users can only remove their own podcasts (or web key / admin)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only remove your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only remove your own podcasts!",
+        ));
     }
 
     // Remove podcast from database
-    state.db_pool.remove_podcast(
-        &request.podcast_name,
-        &request.podcast_url,
-        request.user_id,
-    ).await?;
-    
+    state
+        .db_pool
+        .remove_podcast(
+            &request.podcast_name,
+            &request.podcast_url,
+            request.user_id,
+            crate::services::sync::SyncOrigin::Pinepods,
+        )
+        .await?;
+
     Ok(Json(RemovePodcastResponse { success: true }))
 }
 
@@ -397,7 +461,7 @@ pub async fn remove_podcast_id(
     Json(request): Json<RemovePodcastIdRequest>,
 ) -> Result<Json<RemovePodcastResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -407,14 +471,33 @@ pub async fn remove_podcast_id(
     // Check authorization - users can only remove their own podcasts or have elevated access
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-    
+
     if requesting_user_id != request.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only remove your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only remove your own podcasts!",
+        ));
+    }
+    // remove_podcast_id deletes by podcast id alone, so prove the podcast is the caller's.
+    if !state
+        .db_pool
+        .verify_podcast_belongs_to_user(request.podcast_id, request.user_id)
+        .await?
+    {
+        return Err(AppError::forbidden(
+            "You can only remove your own podcasts!",
+        ));
     }
 
     // Remove podcast from database
-    state.db_pool.remove_podcast_id(request.podcast_id, request.user_id).await?;
-    
+    state
+        .db_pool
+        .remove_podcast_id(
+            request.podcast_id,
+            request.user_id,
+            crate::services::sync::SyncOrigin::Pinepods,
+        )
+        .await?;
+
     Ok(Json(RemovePodcastResponse { success: true }))
 }
 
@@ -437,7 +520,7 @@ pub async fn return_pods(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::PodcastListResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -446,12 +529,14 @@ pub async fn return_pods(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only return podcasts of your own!"));
+        return Err(AppError::forbidden(
+            "You can only return podcasts of your own!",
+        ));
     }
 
     // Get podcasts from database
     let pods = state.db_pool.return_pods(user_id).await?;
-    
+
     Ok(Json(crate::models::PodcastListResponse { pods }))
 }
 
@@ -474,7 +559,7 @@ pub async fn return_pods_extra(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::PodcastExtraListResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -483,12 +568,14 @@ pub async fn return_pods_extra(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only return podcasts of your own!"));
+        return Err(AppError::forbidden(
+            "You can only return podcasts of your own!",
+        ));
     }
 
     // Get podcasts with extra stats from database
     let pods = state.db_pool.return_pods_extra(user_id).await?;
-    
+
     Ok(Json(crate::models::PodcastExtraListResponse { pods }))
 }
 
@@ -530,7 +617,7 @@ pub async fn get_time_info(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::TimeInfoResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -544,7 +631,7 @@ pub async fn get_time_info(
 
     // Get time info from database
     let time_info = state.db_pool.get_time_info(query.user_id).await?;
-    
+
     Ok(Json(time_info))
 }
 
@@ -567,7 +654,7 @@ pub async fn check_podcast(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::CheckPodcastResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -580,8 +667,11 @@ pub async fn check_podcast(
     }
 
     // Check if podcast exists in database
-    let exists = state.db_pool.check_podcast(query.user_id, &query.podcast_name, &query.podcast_url).await?;
-    
+    let exists = state
+        .db_pool
+        .check_podcast(query.user_id, &query.podcast_name, &query.podcast_url)
+        .await?;
+
     Ok(Json(crate::models::CheckPodcastResponse { exists }))
 }
 
@@ -605,7 +695,7 @@ pub async fn check_episode_in_db(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::EpisodeInDbResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -614,13 +704,187 @@ pub async fn check_episode_in_db(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only check episodes in your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only check episodes in your own podcasts!",
+        ));
     }
 
     // Check if episode exists in database
-    let episode_in_db = state.db_pool.check_episode_exists(user_id, &query.episode_title, &query.episode_url).await?;
-    
+    let episode_in_db = state
+        .db_pool
+        .check_episode_exists(user_id, &query.episode_title, &query.episode_url)
+        .await?;
+
     Ok(Json(crate::models::EpisodeInDbResponse { episode_in_db }))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct ResolveFeedEpisodeRequest {
+    pub user_id: i32,
+    /// The podcast's feed address.
+    pub feed_url: String,
+    /// The episode's audio address, as the feed lists it.
+    pub episode_url: String,
+    pub episode_title: String,
+    /// The podcast's Podcast Index ID, when known.
+    pub podcast_index_id: Option<i64>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ResolveFeedEpisodeResponse {
+    pub episode_id: i32,
+    pub podcast_id: i32,
+    /// Whether the user subscribes to the podcast.
+    pub subscribed: bool,
+}
+
+/// The server's ID for an episode of any feed, so it can be played with progress kept, queued,
+/// saved, downloaded or transcribed without subscribing. A podcast the user doesn't subscribe to
+/// gets a row that stays out of their library, sync and refreshes; subscribing later keeps it.
+#[utoipa::path(
+    post,
+    path = "/resolve_feed_episode",
+    tag = "podcasts",
+    summary = "Resolve an episode of any feed",
+    request_body = ResolveFeedEpisodeRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = ResolveFeedEpisodeResponse),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Not your user"),
+        (status = 404, description = "The feed has no such episode"),
+    ),
+)]
+pub async fn resolve_feed_episode(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(request): Json<ResolveFeedEpisodeRequest>,
+) -> Result<Json<ResolveFeedEpisodeResponse>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+    if !check_user_access(&state, &api_key, request.user_id).await? {
+        return Err(AppError::forbidden(
+            "You can only resolve episodes for yourself!",
+        ));
+    }
+    let user_id = request.user_id;
+    let feed_url = request.feed_url.trim();
+    if feed_url.is_empty() || (request.episode_url.is_empty() && request.episode_title.is_empty()) {
+        return Err(AppError::bad_request(
+            "feed_url and the episode's url or title are required",
+        ));
+    }
+    if feed_url.starts_with("local://") {
+        return Err(AppError::not_found("Episode not found"));
+    }
+
+    let db = &state.db_pool;
+    let existing = db.podcast_row_for_feed(user_id, feed_url).await?;
+    let podcast_id = match existing {
+        Some(id) => {
+            db.mark_subscription_use(
+                id,
+                user_id,
+                false,
+                crate::services::sync::SyncOrigin::Pinepods,
+            )
+            .await?;
+            id
+        }
+        None => {
+            let (values, body) = db
+                .get_podcast_values_with_body(feed_url, user_id, None, None)
+                .await?;
+            let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+            let podcast_values = PodcastValues {
+                user_id,
+                pod_title: get("podcastname"),
+                pod_artwork: get("artworkurl"),
+                pod_author: get("author"),
+                categories: serde_json::from_str(
+                    values.get("categories").map(String::as_str).unwrap_or("{}"),
+                )
+                .unwrap_or_default(),
+                pod_description: get("description"),
+                pod_episode_count: get("episodecount").parse().unwrap_or(0),
+                pod_feed_url: feed_url.to_string(),
+                pod_website: get("websiteurl"),
+                pod_explicit: get("explicit") == "True",
+            };
+            db.add_unsubscribed_podcast(
+                &podcast_values,
+                request.podcast_index_id.unwrap_or(0),
+                Some(&body),
+            )
+            .await?
+        }
+    };
+
+    let mut episode_id = db
+        .find_podcast_episode(podcast_id, &request.episode_url, &request.episode_title)
+        .await?;
+    if episode_id.is_none() && existing.is_some() {
+        // The feed may have published it since the row was made: read the feed once more.
+        let (values, body) = db
+            .get_podcast_values_with_body(feed_url, user_id, None, None)
+            .await?;
+        let artwork = values.get("artworkurl").cloned().unwrap_or_default();
+        db.add_episodes(
+            podcast_id,
+            feed_url,
+            &artwork,
+            false,
+            None,
+            None,
+            Some(&body),
+        )
+        .await?;
+        episode_id = db
+            .find_podcast_episode(podcast_id, &request.episode_url, &request.episode_title)
+            .await?;
+    }
+    let episode_id = episode_id.ok_or_else(|| AppError::not_found("Episode not found"))?;
+    let subscribed = db.podcast_subscribed(podcast_id).await?;
+    Ok(Json(ResolveFeedEpisodeResponse {
+        episode_id,
+        podcast_id,
+        subscribed,
+    }))
+}
+
+/// Where an added episode lands. Bottom is last. Top is under the episode playing: the
+/// client's own hint when it sent one, else what any of the user's devices is playing,
+/// else the very top. `position` falls back to the user's setting.
+pub(crate) async fn resolve_queue_placement(
+    state: &AppState,
+    user_id: i32,
+    position: Option<crate::models::QueueAddPosition>,
+    playing: Option<(i32, bool)>,
+) -> Result<crate::database::QueuePlacement, AppError> {
+    use crate::database::QueuePlacement;
+    let position = match position {
+        Some(p) => p,
+        None => state.db_pool.get_queue_add_position(user_id).await?,
+    };
+    if position == crate::models::QueueAddPosition::Bottom {
+        return Ok(QueuePlacement::Bottom);
+    }
+    let anchor = match playing {
+        Some(p) => Some(p),
+        None => state
+            .redis_client
+            .active_session_anchor(user_id)
+            .await
+            .ok()
+            .flatten(),
+    };
+    Ok(match anchor {
+        Some((playing_episode_id, playing_is_youtube)) => QueuePlacement::Under {
+            playing_episode_id,
+            playing_is_youtube,
+        },
+        None => QueuePlacement::Top,
+    })
 }
 
 // Queue episode - matches call_queue_episode from frontend
@@ -642,7 +906,7 @@ pub async fn queue_episode(
     Json(request): Json<crate::models::QueuePodcastRequest>,
 ) -> Result<Json<crate::models::QueueResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -651,30 +915,38 @@ pub async fn queue_episode(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only queue episodes for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only queue episodes for yourself!",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube,
+    )
+    .await?;
 
-    // Insert under the currently-playing episode ("play next"). Prefer the client's
-    // own hint (instant local accuracy); if it didn't send one, fall back to the
-    // user's active session anchor — what any of their devices is currently playing
-    // — so a device that reports its now-playing (but can't name it at add time,
-    // e.g. mobile) still gets correct "play next" placement. Otherwise, top.
-    let placement = match request.playing_episode_id {
-        Some(playing_episode_id) => crate::database::QueuePlacement::Under {
-            playing_episode_id,
-            playing_is_youtube: request.playing_is_youtube.unwrap_or(false),
-        },
-        None => match state.redis_client.active_session_anchor(request.user_id).await {
-            Ok(Some((anchor_id, anchor_is_youtube))) => crate::database::QueuePlacement::Under {
-                playing_episode_id: anchor_id,
-                playing_is_youtube: anchor_is_youtube,
-            },
-            _ => crate::database::QueuePlacement::Top,
-        },
-    };
+    let placement = resolve_queue_placement(
+        &state,
+        request.user_id,
+        request.position,
+        request
+            .playing_episode_id
+            .map(|id| (id, request.playing_is_youtube.unwrap_or(false))),
+    )
+    .await?;
 
     // Queue the episode
-    state.db_pool.queue_episode(request.episode_id, request.user_id, request.is_youtube, placement).await?;
+    state
+        .db_pool
+        .queue_episode(
+            request.episode_id,
+            request.user_id,
+            request.is_youtube,
+            placement,
+        )
+        .await?;
 
     let message = if request.is_youtube {
         "Video queued successfully"
@@ -715,10 +987,20 @@ pub async fn queue_episode_to_top(
     }
 
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only queue episodes for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only queue episodes for yourself!",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube,
+    )
+    .await?;
 
-    state.db_pool
+    state
+        .db_pool
         .move_queue_episode_to_top(request.episode_id, request.user_id, request.is_youtube)
         .await?;
 
@@ -746,7 +1028,7 @@ pub async fn remove_queued_episode(
     Json(request): Json<crate::models::QueuePodcastRequest>,
 ) -> Result<Json<crate::models::QueueResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -755,12 +1037,17 @@ pub async fn remove_queued_episode(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only remove your own queued episodes!"));
+        return Err(AppError::forbidden(
+            "You can only remove your own queued episodes!",
+        ));
     }
 
     // Remove the episode from queue
-    state.db_pool.remove_queued_episode(request.episode_id, request.user_id, request.is_youtube).await?;
-    
+    state
+        .db_pool
+        .remove_queued_episode(request.episode_id, request.user_id, request.is_youtube)
+        .await?;
+
     Ok(Json(crate::models::QueueResponse {
         data: "Successfully Removed Episode From Queue".to_string(),
     }))
@@ -816,7 +1103,7 @@ pub async fn get_queued_episodes(
     State(state): State<AppState>,
 ) -> Result<Json<crate::models::QueuedEpisodesResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -825,15 +1112,17 @@ pub async fn get_queued_episodes(
 
     // Check authorization - users can only get their own queued episodes
     let _requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    
+
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only get your own queued episodes!"));
+        return Err(AppError::forbidden(
+            "You can only get your own queued episodes!",
+        ));
     }
 
     // Get queued episodes from database
     let data = state.db_pool.get_queued_episodes(query.user_id).await?;
-    
+
     Ok(Json(crate::models::QueuedEpisodesResponse { data }))
 }
 
@@ -858,7 +1147,7 @@ pub async fn reorder_queue(
     Json(request): Json<crate::models::ReorderQueueRequest>,
 ) -> Result<Json<crate::models::ReorderQueueResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -908,7 +1197,7 @@ pub async fn save_episode(
     Json(request): Json<crate::models::SavePodcastRequest>,
 ) -> Result<Json<crate::models::SaveEpisodeResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -917,18 +1206,30 @@ pub async fn save_episode(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only save episodes for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only save episodes for yourself!",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube,
+    )
+    .await?;
 
     // Save the episode
-    state.db_pool.save_episode(request.episode_id, request.user_id, request.is_youtube).await?;
-    
+    state
+        .db_pool
+        .save_episode(request.episode_id, request.user_id, request.is_youtube)
+        .await?;
+
     let message = if request.is_youtube {
         "Video saved!"
     } else {
         "Episode saved!"
     };
-    
+
     Ok(Json(crate::models::SaveEpisodeResponse {
         detail: message.to_string(),
     }))
@@ -953,7 +1254,7 @@ pub async fn remove_saved_episode(
     Json(request): Json<crate::models::SavePodcastRequest>,
 ) -> Result<Json<crate::models::SaveEpisodeResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -962,18 +1263,23 @@ pub async fn remove_saved_episode(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only remove your own saved episodes!"));
+        return Err(AppError::forbidden(
+            "You can only remove your own saved episodes!",
+        ));
     }
 
     // Remove the saved episode
-    state.db_pool.remove_saved_episode(request.episode_id, request.user_id, request.is_youtube).await?;
-    
+    state
+        .db_pool
+        .remove_saved_episode(request.episode_id, request.user_id, request.is_youtube)
+        .await?;
+
     let message = if request.is_youtube {
         "Saved video removed."
     } else {
         "Saved episode removed."
     };
-    
+
     Ok(Json(crate::models::SaveEpisodeResponse {
         detail: message.to_string(),
     }))
@@ -1008,7 +1314,9 @@ pub async fn get_saved_episodes(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only get your own saved episodes!"));
+        return Err(AppError::forbidden(
+            "You can only get your own saved episodes!",
+        ));
     }
 
     let limit = params.limit.unwrap_or(50).min(200).max(1);
@@ -1017,9 +1325,15 @@ pub async fn get_saved_episodes(
     let sort_order = params.sort_order.as_deref().unwrap_or("desc");
     let filter = params.filter.as_deref().unwrap_or("all");
 
-    let (saved_episodes, total) = state.db_pool.get_saved_episodes(user_id, limit, offset, sort_by, sort_order, filter).await?;
+    let (saved_episodes, total) = state
+        .db_pool
+        .get_saved_episodes(user_id, limit, offset, sort_by, sort_order, filter)
+        .await?;
 
-    Ok(Json(crate::models::SavedEpisodesResponse { saved_episodes, total }))
+    Ok(Json(crate::models::SavedEpisodesResponse {
+        saved_episodes,
+        total,
+    }))
 }
 
 // Add history - matches call_add_history from frontend
@@ -1041,7 +1355,7 @@ pub async fn add_history(
     Json(request): Json<crate::models::HistoryAddRequest>,
 ) -> Result<Json<crate::models::HistoryResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1050,17 +1364,19 @@ pub async fn add_history(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only add history for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only add history for yourself!",
+        ));
     }
+    super::progress::record_play_start(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube,
+        request.episode_pos as f64,
+    )
+    .await?;
 
-    // Record the history
-    state.db_pool.record_podcast_history(
-        request.episode_id, 
-        request.user_id, 
-        request.episode_pos, 
-        request.is_youtube
-    ).await?;
-    
     Ok(Json(crate::models::HistoryResponse {
         detail: "History recorded successfully.".to_string(),
     }))
@@ -1093,7 +1409,7 @@ pub async fn get_podcast_id(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1102,12 +1418,17 @@ pub async fn get_podcast_id(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only return pocast ids of your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only return pocast ids of your own podcasts!",
+        ));
     }
 
     // Get podcast ID from database
-    let podcast_id = state.db_pool.get_podcast_id(query.user_id, &query.podcast_feed, &query.podcast_title).await?;
-    
+    let podcast_id = state
+        .db_pool
+        .get_podcast_id(query.user_id, &query.podcast_feed, &query.podcast_title)
+        .await?;
+
     // Return podcast ID in properly named field
     Ok(Json(serde_json::json!({ "podcast_id": podcast_id })))
 }
@@ -1137,7 +1458,7 @@ pub async fn download_episode_list(
     State(state): State<AppState>,
 ) -> Result<Json<DownloadedEpisodesResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1146,13 +1467,17 @@ pub async fn download_episode_list(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only return downloaded episodes for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only return downloaded episodes for yourself!",
+        ));
     }
 
     // Get downloaded episodes from database
     let downloaded_episodes = state.db_pool.download_episode_list(query.user_id).await?;
-    
-    Ok(Json(DownloadedEpisodesResponse { downloaded_episodes }))
+
+    Ok(Json(DownloadedEpisodesResponse {
+        downloaded_episodes,
+    }))
 }
 
 // Get podcast-level download summary (no episodes, just counts per podcast)
@@ -1180,21 +1505,27 @@ pub async fn get_podcast_download_summary(
         return Err(AppError::unauthorized("Invalid API key"));
     }
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only get download summaries for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only get download summaries for yourself!",
+        ));
     }
     let search = params.search.as_deref().unwrap_or("");
     let filter = params.filter.as_deref().unwrap_or("all");
-    let podcasts = state.db_pool.get_podcast_download_summary(user_id, search, filter).await?;
+    let podcasts = state
+        .db_pool
+        .get_podcast_download_summary(user_id, search, filter)
+        .await?;
     Ok(Json(PodcastDownloadSummaryResponse { podcasts }))
 }
 
-// Get paginated downloaded episodes for a specific podcast
+// Get paginated downloaded episodes for one podcast, or every podcast when podcast_id is 0
 #[utoipa::path(
     get,
     path = "/podcast_downloads_paged/{user_id}/{podcast_id}",
     tag = "podcasts",
     summary = "Get podcast downloads paged",
-    params(ListQueryParams, ("user_id" = i32, Path), ("podcast_id" = i32, Path)),
+    description = "One page of the user's downloaded episodes and videos. Pass podcast_id 0 for every podcast. `search` is split on whitespace and every word must match the title or podcast name. `filter` is all, unplayed, in_progress or completed; `sort_by` is date, downloaded, duration or title.",
+    params(ListQueryParams, ("user_id" = i32, Path), ("podcast_id" = i32, Path, description = "Podcast to list, or 0 for all")),
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = DownloadedEpisodesPage),
@@ -1219,7 +1550,14 @@ pub async fn get_podcast_downloads_paged(
     let offset = params.offset.unwrap_or(0).max(0);
     let search = params.search.as_deref().unwrap_or("");
     let filter = params.filter.as_deref().unwrap_or("all");
-    let (episodes, total) = state.db_pool.get_podcast_downloads_paged(user_id, podcast_id, limit, offset, search, filter).await?;
+    let sort_by = params.sort_by.as_deref().unwrap_or("date");
+    let sort_order = params.sort_order.as_deref().unwrap_or("desc");
+    let (episodes, total) = state
+        .db_pool
+        .get_podcast_downloads_paged(
+            user_id, podcast_id, limit, offset, search, filter, sort_by, sort_order,
+        )
+        .await?;
     Ok(Json(DownloadedEpisodesPage { episodes, total }))
 }
 
@@ -1264,7 +1602,7 @@ pub async fn download_podcast(
     Json(request): Json<DownloadPodcastRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1273,39 +1611,65 @@ pub async fn download_podcast(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only download content for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only download content for yourself!",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube.unwrap_or(false),
+    )
+    .await?;
 
     // Check if server downloads are enabled
-    let downloads_enabled = state.db_pool.download_status().await?;
+    let downloads_enabled = state.downloads_enabled().await?;
     if !downloads_enabled {
-        return Err(AppError::forbidden("Server downloads are disabled by the administrator."));
+        return Err(AppError::forbidden(
+            "Server downloads are disabled by the administrator.",
+        ));
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
 
     // Check if already downloaded
-    let is_downloaded = state.db_pool.check_downloaded(request.user_id, request.episode_id, is_youtube).await?;
+    let is_downloaded = state
+        .db_pool
+        .check_downloaded(request.user_id, request.episode_id, is_youtube)
+        .await?;
     if is_downloaded {
-        return Ok(Json(serde_json::json!({ "detail": "Content already downloaded." })));
+        return Ok(Json(
+            serde_json::json!({ "detail": "Content already downloaded." }),
+        ));
     }
 
     // Queue the download task using the task system
     let task_id = if is_youtube {
-        state.task_spawner.spawn_download_youtube_video(request.episode_id, request.user_id).await?
+        state
+            .task_spawner
+            .spawn_download_youtube_video(request.episode_id, request.user_id)
+            .await?
     } else {
-        state.task_spawner.spawn_download_podcast_episode(request.episode_id, request.user_id).await?
+        state
+            .task_spawner
+            .spawn_download_podcast_episode(request.episode_id, request.user_id)
+            .await?
     };
 
-    let content_type = if is_youtube { "YouTube video" } else { "Podcast episode" };
-    
+    let content_type = if is_youtube {
+        "YouTube video"
+    } else {
+        "Podcast episode"
+    };
+
     Ok(Json(serde_json::json!({
         "detail": format!("{} download has been queued and will process in the background.", content_type),
         "task_id": task_id
     })))
 }
 
-// Delete a downloaded episode - matches Python delete_episode endpoint  
+// Delete a downloaded episode - matches Python delete_episode endpoint
 #[utoipa::path(
     post,
     path = "/delete_episode",
@@ -1324,7 +1688,7 @@ pub async fn delete_episode(
     Json(request): Json<DeleteEpisodeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1333,31 +1697,68 @@ pub async fn delete_episode(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only delete your own downloads!"));
+        return Err(AppError::forbidden(
+            "You can only delete your own downloads!",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube.unwrap_or(false),
+    )
+    .await?;
 
     let is_youtube = request.is_youtube.unwrap_or(false);
+    delete_download(&state, request.user_id, request.episode_id, is_youtube).await?;
 
-    // Prevent deleting episodes from local podcasts — manage files on disk directly
-    if let Ok(Some(feed_url)) = state.db_pool.get_feed_url_for_episode(request.episode_id).await {
-        if feed_url.starts_with("local://") {
-            return Err(AppError::bad_request(
-                "Cannot delete local podcast episodes. Manage audio files directly on the server and use Refresh to sync.",
-            ));
+    let content_type = if is_youtube { "Video" } else { "Episode" };
+
+    Ok(Json(serde_json::json!({
+        "detail": format!("{} deleted successfully.", content_type)
+    })))
+}
+
+// Remove a user's download of an episode or video: the row, then the file. Returns whether a
+// download was removed. Local podcast files are managed on disk, so those are refused.
+pub(crate) async fn delete_download(
+    state: &AppState,
+    user_id: i32,
+    episode_id: i32,
+    is_youtube: bool,
+) -> Result<bool, AppError> {
+    if !is_youtube {
+        if let Ok(Some(feed_url)) = state.db_pool.get_feed_url_for_episode(episode_id).await {
+            if feed_url.starts_with("local://") {
+                return Err(AppError::bad_request(
+                    "Cannot delete local podcast episodes. Manage audio files directly on the server and use Refresh to sync.",
+                ));
+            }
         }
     }
 
     // Capture the file path before removing the DB record
     let file_path = if is_youtube {
-        state.db_pool.get_video_download_location(request.user_id, request.episode_id).await.ok().flatten()
+        state
+            .db_pool
+            .get_video_download_location(user_id, episode_id)
+            .await
+            .ok()
+            .flatten()
     } else {
-        state.db_pool.get_download_location(request.episode_id, request.user_id).await.ok().flatten()
+        state
+            .db_pool
+            .get_download_location(episode_id, user_id)
+            .await
+            .ok()
+            .flatten()
     };
 
-    // Delete the DB record
-    state.db_pool.delete_episode(request.user_id, request.episode_id, is_youtube).await?;
+    let deleted = state
+        .db_pool
+        .delete_episode(user_id, episode_id, is_youtube)
+        .await?;
 
-    // Remove the file from disk if one was recorded
     if let Some(path) = file_path {
         if tokio::fs::metadata(&path).await.is_ok() {
             if let Err(e) = tokio::fs::remove_file(&path).await {
@@ -1366,11 +1767,7 @@ pub async fn delete_episode(
         }
     }
 
-    let content_type = if is_youtube { "Video" } else { "Episode" };
-
-    Ok(Json(serde_json::json!({
-        "detail": format!("{} deleted successfully.", content_type)
-    })))
+    Ok(deleted)
 }
 
 // Download all episodes of a podcast - matches Python download_all_podcast endpoint
@@ -1392,7 +1789,7 @@ pub async fn download_all_podcast(
     Json(request): Json<DownloadAllPodcastRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1401,20 +1798,32 @@ pub async fn download_all_podcast(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only download content for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only download content for yourself!",
+        ));
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
-    
+
     // Queue the download all task using the task system
     let task_id = if is_youtube {
-        state.task_spawner.spawn_download_all_youtube_videos(request.podcast_id, request.user_id).await?
+        state
+            .task_spawner
+            .spawn_download_all_youtube_videos(request.podcast_id, request.user_id)
+            .await?
     } else {
-        state.task_spawner.spawn_download_all_podcast_episodes(request.podcast_id, request.user_id).await?
+        state
+            .task_spawner
+            .spawn_download_all_podcast_episodes(request.podcast_id, request.user_id)
+            .await?
     };
 
-    let content_type = if is_youtube { "YouTube channel" } else { "Podcast" };
-    
+    let content_type = if is_youtube {
+        "YouTube channel"
+    } else {
+        "Podcast"
+    };
+
     Ok(Json(serde_json::json!({
         "detail": format!("All {} downloads have been queued and will process in the background.", content_type),
         "task_id": task_id
@@ -1441,7 +1850,7 @@ pub async fn download_status(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1450,12 +1859,14 @@ pub async fn download_status(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only get your own download status!"));
+        return Err(AppError::forbidden(
+            "You can only get your own download status!",
+        ));
     }
 
     // Get download status from database
     let status = state.db_pool.get_download_status(user_id).await?;
-    
+
     Ok(Json(serde_json::json!(status)))
 }
 
@@ -1466,10 +1877,12 @@ pub struct PodcastEpisodesQuery {
     pub podcast_id: i32,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
-    pub sort_by: Option<String>,    // "date" | "duration" | "title"
+    pub sort_by: Option<String>, // "date" | "duration" | "title" (downloads also: "downloaded")
     pub sort_order: Option<String>, // "asc" | "desc"
-    pub search: Option<String>,     // free-text term, matched against title and description
-    pub filter: Option<String>,     // "all" | "completed" | "in_progress"
+    /// Words (or "quoted phrases") that must each appear in the title or the description's text.
+    /// Episodes with them in the title come first.
+    pub search: Option<String>,
+    pub filter: Option<String>, // "all" | "completed" | "in_progress" (downloads also: "unplayed")
 }
 
 // Get episodes for a specific podcast - matches Python podcast_episodes endpoint
@@ -1500,7 +1913,9 @@ pub async fn podcast_episodes(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only return episodes of your own!"));
+        return Err(AppError::forbidden(
+            "You can only return episodes of your own!",
+        ));
     }
 
     let sort_by = query.sort_by.as_deref().unwrap_or("date");
@@ -1509,7 +1924,8 @@ pub async fn podcast_episodes(
     let search = query.search.as_deref().unwrap_or("");
 
     // Get podcast episodes from database
-    let (episodes, total) = state.db_pool
+    let (episodes, total) = state
+        .db_pool
         .return_podcast_episodes_capitalized(
             query.user_id,
             query.podcast_id,
@@ -1521,6 +1937,19 @@ pub async fn podcast_episodes(
             filter,
         )
         .await?;
+
+    let terms = crate::services::search_text::SearchTerms::parse(search);
+    let episodes = if terms.is_empty() {
+        episodes
+    } else {
+        episodes
+            .into_iter()
+            .map(|e| PodcastEpisode {
+                match_rank: Some(terms.title_rank(&e.episodetitle)),
+                ..e
+            })
+            .collect()
+    };
 
     Ok(Json(PodcastEpisodesResponse { episodes, total }))
 }
@@ -1552,7 +1981,7 @@ pub async fn get_podcast_id_from_ep_name(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1561,12 +1990,17 @@ pub async fn get_podcast_id_from_ep_name(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only return podcast ids of your own episodes!"));
+        return Err(AppError::forbidden(
+            "You can only return podcast ids of your own episodes!",
+        ));
     }
 
     // Get podcast ID from episode name and URL
-    let podcast_id = state.db_pool.get_podcast_id_from_episode_name(&query.episode_name, &query.episode_url, query.user_id).await?;
-    
+    let podcast_id = state
+        .db_pool
+        .get_podcast_id_from_episode_name(&query.episode_name, &query.episode_url, query.user_id)
+        .await?;
+
     Ok(Json(serde_json::json!({ "podcast_id": podcast_id })))
 }
 
@@ -1596,7 +2030,7 @@ pub async fn get_episode_id_ep_name(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -1605,15 +2039,20 @@ pub async fn get_episode_id_ep_name(
 
     // Check authorization - users can only get their own episodes or have web key access (user ID 1)
     if !check_user_access(&state, &api_key, query.user_id).await? {
-        return Err(AppError::forbidden("You can only return episode ids of your own episodes!"));
+        return Err(AppError::forbidden(
+            "You can only return episode ids of your own episodes!",
+        ));
     }
 
     // Get episode ID from URL
-    let episode_id = state.db_pool.get_episode_id_from_url(&query.episode_url, query.user_id).await?;
-    
+    let episode_id = state
+        .db_pool
+        .get_episode_id_from_url(&query.episode_url, query.user_id)
+        .await?;
+
     match episode_id {
         Some(id) => Ok(Json(serde_json::json!(id))),
-        None => Err(AppError::not_found("Episode not found"))
+        None => Err(AppError::not_found("Episode not found")),
     }
 }
 
@@ -1645,11 +2084,13 @@ pub async fn get_episode_metadata(
     Json(request): Json<EpisodeMetadataRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     // Check if it's web key or user's own key
@@ -1657,16 +2098,30 @@ pub async fn get_episode_metadata(
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id == request.user_id || is_web_key {
-        let episode = state.db_pool.get_episode_metadata(
-            request.episode_id,
-            request.user_id,
-            request.person_episode.unwrap_or(false),
-            request.is_youtube.unwrap_or(false)
-        ).await?;
-        
+        if !request.person_episode.unwrap_or(false) {
+            require_episode_owner(
+                &state,
+                request.user_id,
+                request.episode_id,
+                request.is_youtube.unwrap_or(false),
+            )
+            .await?;
+        }
+        let episode = state
+            .db_pool
+            .get_episode_metadata(
+                request.episode_id,
+                request.user_id,
+                request.person_episode.unwrap_or(false),
+                request.is_youtube.unwrap_or(false),
+            )
+            .await?;
+
         Ok(Json(serde_json::json!({"episode": episode})))
     } else {
-        Err(AppError::forbidden("You can only get metadata for yourself!"))
+        Err(AppError::forbidden(
+            "You can only get metadata for yourself!",
+        ))
     }
 }
 
@@ -1696,20 +2151,27 @@ pub async fn fetch_podcasting_2_data(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Invalid API key or insufficient permissions"));
+        return Err(AppError::unauthorized(
+            "Invalid API key or insufficient permissions",
+        ));
     }
 
-    // Get the episode_id and user_id from query parameters  
+    // Get the episode_id and user_id from query parameters
     let episode_id = query.episode_id;
     let user_id = query.user_id;
-    
+    crate::handlers::require_user_access(&state, &api_key, user_id).await?;
+    require_episode_owner(&state, user_id, episode_id, false).await?;
+
     // Call the database method to fetch podcasting 2.0 data
-    let data = state.db_pool.fetch_podcasting_2_data(episode_id, user_id).await?;
-    
+    let data = state
+        .db_pool
+        .fetch_podcasting_2_data(episode_id, user_id)
+        .await?;
+
     Ok(Json(data))
 }
 
@@ -1745,25 +2207,32 @@ pub async fn get_auto_download_status(
     Json(request): Json<AutoDownloadStatusRequest>,
 ) -> Result<Json<AutoDownloadStatusResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only get the status for your own podcast."));
+        return Err(AppError::forbidden(
+            "You can only get the status for your own podcast.",
+        ));
     }
 
-    let status = state.db_pool.call_get_auto_download_status(request.podcast_id, request.user_id).await?;
+    let status = state
+        .db_pool
+        .call_get_auto_download_status(request.podcast_id, request.user_id)
+        .await?;
     if status.is_none() {
         return Err(AppError::not_found("Podcast not found"));
     }
 
     Ok(Json(AutoDownloadStatusResponse {
-        auto_download: status.unwrap()
+        auto_download: status.unwrap(),
     }))
 }
 
@@ -1803,21 +2272,28 @@ pub async fn get_auto_queue_status(
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only get the status for your own podcast."));
+        return Err(AppError::forbidden(
+            "You can only get the status for your own podcast.",
+        ));
     }
 
-    let status = state.db_pool.call_get_auto_queue_status(request.podcast_id, request.user_id).await?;
+    let status = state
+        .db_pool
+        .call_get_auto_queue_status(request.podcast_id, request.user_id)
+        .await?;
     if status.is_none() {
         return Err(AppError::not_found("Podcast not found"));
     }
 
     Ok(Json(AutoQueueStatusResponse {
-        auto_queue: status.unwrap()
+        auto_queue: status.unwrap(),
     }))
 }
 
@@ -1854,21 +2330,28 @@ pub async fn get_auto_play_next_status(
 
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only get the status for your own podcast."));
+        return Err(AppError::forbidden(
+            "You can only get the status for your own podcast.",
+        ));
     }
 
-    let status = state.db_pool.get_auto_play_next_status(request.podcast_id, request.user_id).await?;
+    let status = state
+        .db_pool
+        .get_auto_play_next_status(request.podcast_id, request.user_id)
+        .await?;
     if status.is_none() {
         return Err(AppError::not_found("Podcast not found"));
     }
 
     Ok(Json(AutoPlayNextStatusResponse {
-        auto_play_next: status.unwrap()
+        auto_play_next: status.unwrap(),
     }))
 }
 
@@ -1900,15 +2383,23 @@ pub async fn get_next_podcast_episode(
 
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only access your own episodes."));
+        return Err(AppError::forbidden(
+            "You can only access your own episodes.",
+        ));
     }
+    require_episode_owner(&state, request.user_id, request.episode_id, false).await?;
 
-    let episode = state.db_pool.get_next_podcast_episode(request.episode_id, request.user_id).await?;
+    let episode = state
+        .db_pool
+        .get_next_podcast_episode(request.episode_id, request.user_id)
+        .await?;
     Ok(Json(episode))
 }
 
@@ -1940,15 +2431,22 @@ pub async fn get_next_playlist_episode(
 
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only access your own episodes."));
+        return Err(AppError::forbidden(
+            "You can only access your own episodes.",
+        ));
     }
 
-    let episode = state.db_pool.get_next_playlist_episode(request.episode_id, request.playlist_id, request.user_id).await?;
+    let episode = state
+        .db_pool
+        .get_next_playlist_episode(request.episode_id, request.playlist_id, request.user_id)
+        .await?;
     Ok(Json(episode))
 }
 
@@ -1986,11 +2484,13 @@ pub async fn get_feed_cutoff_days(
     State(state): State<AppState>,
 ) -> Result<Json<FeedCutoffDaysResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     // Check if it's web key or user's own key
@@ -1998,18 +2498,25 @@ pub async fn get_feed_cutoff_days(
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id == query.user_id || is_web_key {
-        let feed_cutoff_days = state.db_pool.get_feed_cutoff_days(query.podcast_id, query.user_id).await?;
+        let feed_cutoff_days = state
+            .db_pool
+            .get_feed_cutoff_days(query.podcast_id, query.user_id)
+            .await?;
         if let Some(cutoff_days) = feed_cutoff_days {
             Ok(Json(FeedCutoffDaysResponse {
                 podcast_id: query.podcast_id,
                 user_id: query.user_id,
-                feed_cutoff_days: cutoff_days
+                feed_cutoff_days: cutoff_days,
             }))
         } else {
-            Err(AppError::not_found("Podcast not found or does not belong to the user."))
+            Err(AppError::not_found(
+                "Podcast not found or does not belong to the user.",
+            ))
         }
     } else {
-        Err(AppError::forbidden("You can only access settings of your own podcasts!"))
+        Err(AppError::forbidden(
+            "You can only access settings of your own podcasts!",
+        ))
     }
 }
 
@@ -2045,7 +2552,7 @@ pub async fn get_notification_status(
     Json(request): Json<PodcastNotificationStatusRequest>,
 ) -> Result<Json<NotificationStatusResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -2056,13 +2563,15 @@ pub async fn get_notification_status(
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id == request.user_id || is_web_key {
-        let enabled = state.db_pool.get_podcast_notification_status(
-            request.podcast_id,
-            request.user_id
-        ).await?;
+        let enabled = state
+            .db_pool
+            .get_podcast_notification_status(request.podcast_id, request.user_id)
+            .await?;
         Ok(Json(NotificationStatusResponse { enabled }))
     } else {
-        Err(AppError::forbidden("You can only check your own podcast settings"))
+        Err(AppError::forbidden(
+            "You can only check your own podcast settings",
+        ))
     }
 }
 
@@ -2108,10 +2617,15 @@ pub async fn get_podcast_favorite_status(
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id == request.user_id || is_web_key {
-        let is_favorite = state.db_pool.get_podcast_favorite_status(request.user_id, request.podcast_id).await?;
+        let is_favorite = state
+            .db_pool
+            .get_podcast_favorite_status(request.user_id, request.podcast_id)
+            .await?;
         Ok(Json(FavoriteStatusResponse { is_favorite }))
     } else {
-        Err(AppError::forbidden("You can only check your own podcast settings"))
+        Err(AppError::forbidden(
+            "You can only check your own podcast settings",
+        ))
     }
 }
 
@@ -2151,11 +2665,13 @@ pub async fn get_play_episode_details(
     Json(request): Json<PlayEpisodeDetailsRequest>,
 ) -> Result<Json<PlayEpisodeDetailsResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2163,20 +2679,25 @@ pub async fn get_play_episode_details(
 
     if key_id == request.user_id || is_web_key {
         // Get all details in one function call
-        let (playback_speed, start_skip, end_skip, playback_speed_customized) = state.db_pool.get_play_episode_details(
-            request.user_id,
-            request.podcast_id,
-            request.is_youtube.unwrap_or(false)
-        ).await?;
+        let (playback_speed, start_skip, end_skip, playback_speed_customized) = state
+            .db_pool
+            .get_play_episode_details(
+                request.user_id,
+                request.podcast_id,
+                request.is_youtube.unwrap_or(false),
+            )
+            .await?;
 
         Ok(Json(PlayEpisodeDetailsResponse {
             playback_speed,
             start_skip,
             end_skip,
-            playback_speed_customized
+            playback_speed_customized,
         }))
     } else {
-        Err(AppError::forbidden("You can only get metadata for yourself!"))
+        Err(AppError::forbidden(
+            "You can only get metadata for yourself!",
+        ))
     }
 }
 
@@ -2206,16 +2727,21 @@ pub async fn fetch_podcasting_2_pod_data(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Invalid API key or insufficient permissions"));
+        return Err(AppError::unauthorized(
+            "Invalid API key or insufficient permissions",
+        ));
     }
 
-    // Fetch podcasting 2.0 podcast data
-    let data = state.db_pool.fetch_podcasting_2_pod_data(query.podcast_id, query.user_id).await?;
-    
+    crate::handlers::require_user_access(&state, &api_key, query.user_id).await?;
+    let data = state
+        .db_pool
+        .fetch_podcasting_2_pod_data(query.podcast_id, query.user_id)
+        .await?;
+
     Ok(Json(data))
 }
 
@@ -2252,6 +2778,8 @@ pub async fn update_episode_duration(
             "Your API key is either invalid or does not have correct permission",
         ));
     }
+    let caller = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    require_episode_owner(&state, caller, request.episode_id, request.is_youtube).await?;
 
     state
         .db_pool
@@ -2289,11 +2817,13 @@ pub async fn mark_episode_completed(
     Json(request): Json<MarkEpisodeCompletedRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2301,6 +2831,7 @@ pub async fn mark_episode_completed(
 
     if key_id == request.user_id || is_web_key {
         let is_youtube = request.is_youtube.unwrap_or(false);
+        require_episode_owner(&state, request.user_id, request.episode_id, is_youtube).await?;
 
         // Decide whether this looks like a natural playback completion *before*
         // marking: the check reads the stored position/history timestamp, which
@@ -2312,11 +2843,15 @@ pub async fn mark_episode_completed(
             .await
             .unwrap_or(false);
 
-        state.db_pool.mark_episode_completed(
-            request.episode_id,
-            request.user_id,
-            is_youtube
-        ).await?;
+        state
+            .db_pool
+            .mark_episode_completed(
+                request.episode_id,
+                request.user_id,
+                is_youtube,
+                crate::services::sync::SyncOrigin::Pinepods,
+            )
+            .await?;
 
         if natural_completion {
             let notif_state = state.clone();
@@ -2336,9 +2871,13 @@ pub async fn mark_episode_completed(
             });
         }
 
-        Ok(Json(serde_json::json!({ "detail": "Episode marked as completed." })))
+        Ok(Json(
+            serde_json::json!({ "detail": "Episode marked as completed." }),
+        ))
     } else {
-        Err(AppError::forbidden("You can only mark episodes as completed for yourself."))
+        Err(AppError::forbidden(
+            "You can only mark episodes as completed for yourself.",
+        ))
     }
 }
 
@@ -2361,11 +2900,13 @@ pub async fn increment_played(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2373,10 +2914,14 @@ pub async fn increment_played(
 
     if key_id == user_id || is_web_key {
         state.db_pool.increment_played(user_id).await?;
-        
-        Ok(Json(serde_json::json!({ "detail": "Played count incremented." })))
+
+        Ok(Json(
+            serde_json::json!({ "detail": "Played count incremented." }),
+        ))
     } else {
-        Err(AppError::forbidden("You can only increment your own play count."))
+        Err(AppError::forbidden(
+            "You can only increment your own play count.",
+        ))
     }
 }
 
@@ -2407,30 +2952,46 @@ pub async fn get_podcast_id_from_ep_id(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id == query.user_id || is_web_key {
-        let podcast_id = state.db_pool.get_podcast_id_from_episode(
-            query.episode_id,
+        require_episode_owner(
+            &state,
             query.user_id,
-            query.is_youtube.unwrap_or(false)
-        ).await?;
-        
+            query.episode_id,
+            query.is_youtube.unwrap_or(false),
+        )
+        .await?;
+        let podcast_id = state
+            .db_pool
+            .get_podcast_id_from_episode(
+                query.episode_id,
+                query.user_id,
+                query.is_youtube.unwrap_or(false),
+            )
+            .await?;
+
         if let Some(podcast_id) = podcast_id {
             Ok(Json(serde_json::json!({ "podcast_id": podcast_id })))
         } else {
-            Err(AppError::not_found("Episode not found or does not belong to user"))
+            Err(AppError::not_found(
+                "Episode not found or does not belong to user",
+            ))
         }
     } else {
-        Err(AppError::forbidden("You can only return podcast ids of your own podcasts!"))
+        Err(AppError::forbidden(
+            "You can only return podcast ids of your own podcasts!",
+        ))
     }
 }
 
@@ -2459,11 +3020,13 @@ pub async fn get_stats(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2471,14 +3034,26 @@ pub async fn get_stats(
 
     if key_id == query.user_id || is_web_key {
         let stats = state.db_pool.get_stats(query.user_id).await?;
-        
-        if let Some(stats) = stats {
+
+        if let Some(mut stats) = stats {
+            if let Some(obj) = stats.as_object_mut() {
+                obj.extend(
+                    crate::handlers::sync_settings::user_stats_sync_fields(
+                        &state,
+                        &headers,
+                        query.user_id,
+                    )
+                    .await?,
+                );
+            }
             Ok(Json(stats))
         } else {
             Err(AppError::not_found("Stats not found for the given user ID"))
         }
     } else {
-        Err(AppError::forbidden("You can only get stats for your own account."))
+        Err(AppError::forbidden(
+            "You can only get stats for your own account.",
+        ))
     }
 }
 
@@ -2510,7 +3085,9 @@ pub async fn get_extended_stats(
 
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -2520,7 +3097,120 @@ pub async fn get_extended_stats(
         let stats = state.db_pool.get_extended_stats(query.user_id).await?;
         Ok(Json(stats))
     } else {
-        Err(AppError::forbidden("You can only get stats for your own account."))
+        Err(AppError::forbidden(
+            "You can only get stats for your own account.",
+        ))
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ListeningReportQuery {
+    pub user_id: i32,
+    /// First day of the period (`YYYY-MM-DD`, the user's timezone). With `end`; both omitted
+    /// for all time.
+    pub start: Option<String>,
+    /// Last day of the period, inclusive.
+    pub end: Option<String>,
+}
+
+/// What the user listened to over a period or all time: totals, top podcasts, episodes,
+/// categories and people, when they listened, sessions, time saved, apps and downloads.
+#[utoipa::path(
+    get,
+    path = "/listening_report",
+    tag = "podcasts",
+    summary = "Get a listening report",
+    params(ListeningReportQuery),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "The report", body = crate::database::ListeningReport),
+        (status = 400, description = "A malformed or one-sided period"),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's report"),
+    ),
+)]
+pub async fn get_listening_report(
+    Query(query): Query<ListeningReportQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<crate::database::ListeningReport>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
+    }
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if key_id != query.user_id && !is_web_key {
+        return Err(AppError::forbidden(
+            "You can only get stats for your own account.",
+        ));
+    }
+    let day = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map_err(|_| AppError::bad_request("Dates are YYYY-MM-DD"))
+    };
+    let range = match (query.start.as_deref(), query.end.as_deref()) {
+        (None, None) => None,
+        (Some(s), Some(e)) => {
+            let (s, e) = (day(s)?, day(e)?);
+            if e < s {
+                return Err(AppError::bad_request("The period ends before it starts"));
+            }
+            Some((s, e))
+        }
+        _ => return Err(AppError::bad_request("Give both start and end, or neither")),
+    };
+    Ok(Json(
+        state.db_pool.listening_report(query.user_id, range).await?,
+    ))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct RewindQuery {
+    pub user_id: i32,
+    /// `YYYY` for a year, `YYYY-MM` for a month (the user's timezone).
+    pub period: String,
+}
+
+/// A month's or a year's listening for the Rewind story: the period's listening report, the
+/// period before's total, the first play and the podcasts first played in it.
+#[utoipa::path(
+    get,
+    path = "/rewind",
+    tag = "podcasts",
+    summary = "Get a Rewind",
+    params(RewindQuery),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "The Rewind", body = crate::database::Rewind),
+        (status = 400, description = "A malformed period"),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 403, description = "Another user's Rewind"),
+    ),
+)]
+pub async fn get_rewind(
+    Query(query): Query<RewindQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<crate::database::Rewind>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
+    }
+    let is_web_key = state.db_pool.is_web_key(&api_key).await?;
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if key_id != query.user_id && !is_web_key {
+        return Err(AppError::forbidden(
+            "You can only get stats for your own account.",
+        ));
+    }
+    match state.db_pool.rewind(query.user_id, &query.period).await? {
+        Some(rewind) => Ok(Json(rewind)),
+        None => Err(AppError::bad_request("The period is YYYY or YYYY-MM")),
     }
 }
 
@@ -2541,15 +3231,17 @@ pub async fn get_pinepods_version(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     let version = state.db_pool.get_pinepods_version().await?;
-    
+
     Ok(Json(serde_json::json!({ "data": version })))
 }
 
@@ -2599,14 +3291,18 @@ pub async fn search_data(
 
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
+    crate::handlers::require_user_access(&state, &api_key, request.user_id).await?;
 
-    let limit  = params.limit.unwrap_or(50).min(200);
+    let limit = params.limit.unwrap_or(50).min(200);
     let offset = params.offset.unwrap_or(0).max(0);
     let filter = params.filter.as_deref().unwrap_or("all");
 
-    let (result, total) = state.db_pool
+    let (result, total) = state
+        .db_pool
         .search_data(
             &request.search_term,
             request.user_id,
@@ -2617,7 +3313,10 @@ pub async fn search_data(
         )
         .await?;
 
-    Ok(Json(SearchDataResponse { data: result, total }))
+    Ok(Json(SearchDataResponse {
+        data: result,
+        total,
+    }))
 }
 
 // Request for fetch_transcript - proxy to avoid CORS issues
@@ -2649,47 +3348,65 @@ pub async fn fetch_transcript(
     // Verify API key
     let is_valid = _state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
-        return Err(AppError::unauthorized("Your API key is either invalid or does not have correct permission"));
+        return Err(AppError::unauthorized(
+            "Your API key is either invalid or does not have correct permission",
+        ));
     }
 
     // Internal AI transcript (#726): resolve from the DB and return as SRT so it renders through
     // the same transcript UI as feed transcripts. URL form: pinepods-internal://transcript/<id>
     if let Some(rest) = request.url.strip_prefix("pinepods-internal://transcript/") {
         if let Ok(episode_id) = rest.parse::<i32>() {
-            return match crate::services::transcription::get_episode_transcript_srt(&_state.db_pool, episode_id).await {
+            let user_id = _state.db_pool.get_user_id_from_api_key(&api_key).await?;
+            require_episode_owner(&_state, user_id, episode_id, false).await?;
+            return match crate::services::transcription::get_episode_transcript_srt(
+                &_state.db_pool,
+                episode_id,
+            )
+            .await
+            {
                 Ok(Some(srt)) => Ok(Json(serde_json::json!({ "success": true, "content": srt }))),
-                Ok(None) => Ok(Json(serde_json::json!({ "success": false, "error": "No transcript available" }))),
+                Ok(None) => Ok(Json(
+                    serde_json::json!({ "success": false, "error": "No transcript available" }),
+                )),
                 Err(e) => Ok(Json(serde_json::json!({ "success": false, "error": e }))),
             };
         }
-        return Ok(Json(serde_json::json!({ "success": false, "error": "Invalid internal transcript URL" })));
+        return Ok(Json(
+            serde_json::json!({ "success": false, "error": "Invalid internal transcript URL" }),
+        ));
     }
 
-    // Fetch the transcript content from the external URL
-    let client = reqwest::Client::new();
-    match client.get(&request.url).send().await {
-        Ok(response) => {
-            match response.text().await {
-                Ok(content) => {
-                    Ok(Json(serde_json::json!({
-                        "success": true,
-                        "content": content
-                    })))
-                }
-                Err(e) => {
-                    Ok(Json(serde_json::json!({
-                        "success": false,
-                        "error": format!("Failed to read response text: {}", e)
-                    })))
-                }
-            }
-        }
-        Err(e) => {
-            Ok(Json(serde_json::json!({
+    // The URL is caller-supplied and the body is returned, so keep it off internal hosts.
+    if let Err(reason) =
+        crate::services::url_guard::ensure_safe_public_url_async(&request.url).await
+    {
+        warn!(
+            "Refusing to fetch transcript from unsafe URL {}: {}",
+            request.url, reason
+        );
+        return Err(AppError::bad_request("Transcript URL is not allowed"));
+    }
+
+    match crate::services::http::feed_client()
+        .get(&request.url)
+        .send()
+        .await
+    {
+        Ok(response) => match response.text().await {
+            Ok(content) => Ok(Json(serde_json::json!({
+                "success": true,
+                "content": content
+            }))),
+            Err(e) => Ok(Json(serde_json::json!({
                 "success": false,
-                "error": format!("Failed to fetch transcript: {}", e)
-            })))
-        }
+                "error": format!("Failed to read response text: {}", e)
+            }))),
+        },
+        Err(e) => Ok(Json(serde_json::json!({
+            "success": false,
+            "error": format!("Failed to fetch transcript: {}", e)
+        }))),
     }
 }
 
@@ -2718,17 +3435,19 @@ pub async fn home_overview(
     Query(query): Query<HomeOverviewQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only access their own data
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id != query.user_id {
-        return Err(AppError::forbidden("You can only view your own home overview!"));
+        return Err(AppError::forbidden(
+            "You can only view your own home overview!",
+        ));
     }
 
     let home_data = state.db_pool.get_home_overview(query.user_id).await?;
-    
+
     Ok(Json(home_data))
 }
 
@@ -2757,7 +3476,7 @@ pub async fn get_playlists(
     Query(query): Query<GetPlaylistsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only access their own data
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -2767,7 +3486,7 @@ pub async fn get_playlists(
     }
 
     let playlists = state.db_pool.get_playlists(query.user_id).await?;
-    
+
     Ok(Json(serde_json::json!({ "playlists": playlists })))
 }
 
@@ -2799,18 +3518,37 @@ pub async fn mark_episode_uncompleted(
     Json(request): Json<MarkEpisodeUncompletedRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only mark their own episodes as uncompleted
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id != request.user_id {
-        return Err(AppError::forbidden("You can only mark episodes as uncompleted for yourself."));
+        return Err(AppError::forbidden(
+            "You can only mark episodes as uncompleted for yourself.",
+        ));
     }
+    require_episode_owner(
+        &state,
+        request.user_id,
+        request.episode_id,
+        request.is_youtube,
+    )
+    .await?;
 
-    state.db_pool.mark_episode_uncompleted(request.episode_id, request.user_id, request.is_youtube).await?;
-    
-    Ok(Json(serde_json::json!({ "detail": "Episode marked as uncompleted." })))
+    state
+        .db_pool
+        .mark_episode_uncompleted(
+            request.episode_id,
+            request.user_id,
+            request.is_youtube,
+            crate::services::sync::SyncOrigin::Pinepods,
+        )
+        .await?;
+
+    Ok(Json(
+        serde_json::json!({ "detail": "Episode marked as uncompleted." }),
+    ))
 }
 
 // Request struct for record_listen_duration
@@ -2821,9 +3559,13 @@ pub struct RecordListenDurationRequest {
     pub listen_duration: f64,
     #[serde(default)]
     pub is_youtube: bool,
+    /// The player's duration for the episode in seconds, if it knows it. Stored when the feed
+    /// gave none (new episodes beyond the newest few are inserted with duration 0).
+    #[serde(default)]
+    pub episode_duration: Option<f64>,
 }
 
-// Record listen duration - matches Python api record_listen_duration function exactly
+// The position report of apps older than `POST /progress`.
 #[utoipa::path(
     post,
     path = "/record_listen_duration",
@@ -2842,11 +3584,13 @@ pub async fn record_listen_duration(
     Json(data): Json<RecordListenDurationRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Ignore listen duration for episodes with ID 0
     if data.episode_id == 0 {
-        return Ok(Json(serde_json::json!({ "detail": "Listen duration for episode ID 0 is ignored." })));
+        return Ok(Json(
+            serde_json::json!({ "detail": "Listen duration for episode ID 0 is ignored." }),
+        ));
     }
 
     // Check authorization - web key or user can only record their own duration
@@ -2854,81 +3598,24 @@ pub async fn record_listen_duration(
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != data.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only record your own listen duration"));
+        return Err(AppError::forbidden(
+            "You can only record your own listen duration",
+        ));
     }
+    super::progress::record_untimed_position(
+        &state,
+        &api_key,
+        data.user_id,
+        data.episode_id,
+        data.is_youtube,
+        data.listen_duration,
+        data.episode_duration,
+    )
+    .await?;
 
-    let previous_duration = if data.is_youtube {
-        state.db_pool.record_youtube_listen_duration(data.episode_id, data.user_id, data.listen_duration).await?
-    } else {
-        state.db_pool.record_listen_duration(data.episode_id, data.user_id, data.listen_duration).await?
-    };
-
-    // Playback notifications (start fallback + 25/50/75% milestones). Spawned so
-    // a slow notification server never delays the reporting client.
-    {
-        let notif_state = state.clone();
-        let user_id = data.user_id;
-        let episode_id = data.episode_id;
-        let is_youtube = data.is_youtube;
-        let position_sec = data.listen_duration;
-        let previous_position = previous_duration.unwrap_or(0);
-        tokio::spawn(async move {
-            if let Err(e) = crate::services::playback_notifications::notify_report(
-                &notif_state,
-                user_id,
-                episode_id,
-                is_youtube,
-                position_sec,
-                previous_position,
-            )
-            .await
-            {
-                tracing::warn!("Playback progress notification failed: {e}");
-            }
-        });
-    }
-
-    // Check if episode should be auto-completed based on user's setting
-    let auto_complete_seconds = state.db_pool.get_user_auto_complete_seconds(data.user_id).await.unwrap_or(0);
-    
-    if auto_complete_seconds > 0 {
-        // Get episode duration
-        let episode_duration = if data.is_youtube {
-            state.db_pool.get_youtube_episode_duration(data.episode_id).await.unwrap_or(0)
-        } else {
-            state.db_pool.get_episode_duration(data.episode_id).await.unwrap_or(0)
-        };
-        
-        if episode_duration > 0 {
-            let remaining_time = episode_duration as f64 - data.listen_duration;
-            
-            // Auto-complete if remaining time <= auto_complete_seconds
-            // Also handle cases where listen_duration exceeds episode_duration (dynamic ads, etc.)
-            if remaining_time <= auto_complete_seconds as f64 || data.listen_duration >= episode_duration as f64 {
-                let _ = state.db_pool.mark_episode_completed(data.episode_id, data.user_id, data.is_youtube).await;
-
-                // Natural completion: fire the finish notification (deduped).
-                let notif_state = state.clone();
-                let user_id = data.user_id;
-                let episode_id = data.episode_id;
-                let is_youtube = data.is_youtube;
-                tokio::spawn(async move {
-                    if let Err(e) = crate::services::playback_notifications::notify_finish(
-                        &notif_state,
-                        user_id,
-                        episode_id,
-                        is_youtube,
-                    )
-                    .await
-                    {
-                        tracing::warn!("Playback finish notification failed: {e}");
-                    }
-                });
-            }
-        }
-    }
-
-    Ok(Json(serde_json::json!({ "detail": "Listen duration recorded." })))
+    Ok(Json(
+        serde_json::json!({ "detail": "Listen duration recorded." }),
+    ))
 }
 
 // Get user history - matches Python user_history endpoint exactly
@@ -2951,14 +3638,16 @@ pub async fn user_history(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only get their own history
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only return history for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only return history for yourself!",
+        ));
     }
 
     let limit = params.limit.unwrap_or(50).min(200).max(1);
@@ -2967,7 +3656,10 @@ pub async fn user_history(
     let sort_order = params.sort_order.as_deref().unwrap_or("desc");
     let filter = params.filter.as_deref().unwrap_or("all");
 
-    let (history, total) = state.db_pool.user_history(user_id, limit, offset, sort_by, sort_order, filter).await?;
+    let (history, total) = state
+        .db_pool
+        .user_history(user_id, limit, offset, sort_by, sort_order, filter)
+        .await?;
     Ok(Json(serde_json::json!({ "data": history, "total": total })))
 }
 
@@ -2990,18 +3682,22 @@ pub async fn increment_listen_time(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only increment their own time
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only increment your own listen time."));
+        return Err(AppError::forbidden(
+            "You can only increment your own listen time.",
+        ));
     }
 
-    state.db_pool.increment_listen_time(user_id).await?;
-    Ok(Json(serde_json::json!({ "detail": "Listen time incremented." })))
+    super::progress::record_untimed_minute(&state, &api_key, user_id).await?;
+    Ok(Json(
+        serde_json::json!({ "detail": "Listen time incremented." }),
+    ))
 }
 
 // Request struct for get_playback_speed
@@ -3030,18 +3726,25 @@ pub async fn get_playback_speed(
     Json(data): Json<GetPlaybackSpeedRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only get their own playback speed
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != data.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only get metadata for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only get metadata for yourself!",
+        ));
     }
 
-    let playback_speed = state.db_pool.get_playback_speed(data.user_id, false, data.podcast_id).await?;
-    Ok(Json(serde_json::json!({ "playback_speed": playback_speed })))
+    let playback_speed = state
+        .db_pool
+        .get_playback_speed(data.user_id, false, data.podcast_id)
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "playback_speed": playback_speed }),
+    ))
 }
 
 // Request struct for get_auto_download_delete_days (#655)
@@ -3070,18 +3773,25 @@ pub async fn get_auto_download_delete_days(
     Json(data): Json<GetAutoDownloadDeleteDaysRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only get their own metadata
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != data.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only get metadata for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only get metadata for yourself!",
+        ));
     }
 
-    let (days, customized) = state.db_pool.get_auto_download_delete_days(data.user_id, data.podcast_id).await?;
-    Ok(Json(serde_json::json!({ "days": days, "customized": customized })))
+    let (days, customized) = state
+        .db_pool
+        .get_auto_download_delete_days(data.user_id, data.podcast_id)
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "days": days, "customized": customized }),
+    ))
 }
 
 // Request struct for get_default_volume (#828)
@@ -3109,14 +3819,16 @@ pub async fn get_default_volume(
     Json(data): Json<GetDefaultVolumeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only get their own metadata
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != data.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only get metadata for yourself!"));
+        return Err(AppError::forbidden(
+            "You can only get metadata for yourself!",
+        ));
     }
 
     let volume = state.db_pool.get_default_volume(data.user_id).await?;
@@ -3151,13 +3863,15 @@ pub async fn get_playlist_episodes(
     Query(query): Query<GetPlaylistEpisodesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only access their own playlists
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if key_id != query.user_id {
-        return Err(AppError::forbidden("You can only view your own playlist episodes!"));
+        return Err(AppError::forbidden(
+            "You can only view your own playlist episodes!",
+        ));
     }
 
     let limit = query.limit.unwrap_or(50).min(200).max(1);
@@ -3166,18 +3880,24 @@ pub async fn get_playlist_episodes(
     // Refresh PlaylistContents on first page load so next-episode lookups stay in sync
     // with what the user sees in the UI.
     if offset == 0 {
-        if let Err(e) = state.db_pool.update_playlist_contents(query.playlist_id).await {
-            tracing::warn!("Failed to refresh playlist contents for {}: {}", query.playlist_id, e);
+        if let Err(e) = state
+            .db_pool
+            .update_playlist_contents(query.playlist_id)
+            .await
+        {
+            tracing::warn!(
+                "Failed to refresh playlist contents for {}: {}",
+                query.playlist_id,
+                e
+            );
         }
     }
 
     // Use new dynamic playlist system
-    let playlist_response = state.db_pool.get_playlist_episodes_dynamic(
-        query.playlist_id,
-        query.user_id,
-        limit,
-        offset,
-    ).await?;
+    let playlist_response = state
+        .db_pool
+        .get_playlist_episodes_dynamic(query.playlist_id, query.user_id, limit, offset)
+        .await?;
 
     // Return in format expected by frontend
     Ok(Json(serde_json::to_value(playlist_response)?))
@@ -3202,17 +3922,22 @@ pub async fn get_podcast_details(
     Query(query): Query<GetPodcastDetailsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-    
+    require_valid_api_key(&state, &api_key).await?;
+
     // Check authorization - user can only access their own podcasts
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
-    
+
     if key_id != query.user_id {
-        return Err(AppError::forbidden("You can only view your own podcast details!"));
+        return Err(AppError::forbidden(
+            "You can only view your own podcast details!",
+        ));
     }
-    
-    let podcast_details = state.db_pool.get_podcast_details(query.user_id, query.podcast_id).await?;
-    
+
+    let podcast_details = state
+        .db_pool
+        .get_podcast_details(query.user_id, query.podcast_id)
+        .await?;
+
     Ok(Json(serde_json::json!({ "details": podcast_details })))
 }
 
@@ -3242,20 +3967,25 @@ pub async fn youtube_episodes(
     Query(query): Query<YouTubeEpisodesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - web key or user can only return episodes of their own
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
 
     if key_id != query.user_id && !is_web_key {
-        return Err(AppError::forbidden("You can only return episodes of your own!"));
+        return Err(AppError::forbidden(
+            "You can only return episodes of your own!",
+        ));
     }
 
-    let episodes = state.db_pool.return_youtube_episodes(query.user_id, query.podcast_id).await?;
-    
+    let episodes = state
+        .db_pool
+        .return_youtube_episodes(query.user_id, query.podcast_id)
+        .await?;
+
     let episodes_result = episodes.unwrap_or_else(|| vec![]);
-    
+
     Ok(Json(serde_json::json!({ "episodes": episodes_result })))
 }
 
@@ -3286,25 +4016,26 @@ pub async fn remove_youtube_channel(
     Json(data): Json<RemoveYouTubeChannelRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if the provided API key is the web key (elevated access)
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
-    
+
     if !is_web_key {
         // Get user ID from API key and check authorization
         let user_id_from_api_key = state.db_pool.get_user_id_from_api_key(&api_key).await?;
         if data.user_id != user_id_from_api_key {
-            return Err(AppError::forbidden("You are not authorized to remove channels for other users"));
+            return Err(AppError::forbidden(
+                "You are not authorized to remove channels for other users",
+            ));
         }
     }
 
     // Remove the YouTube channel
-    state.db_pool.remove_youtube_channel_by_url(
-        &data.channel_name,
-        &data.channel_url,
-        data.user_id,
-    ).await?;
+    state
+        .db_pool
+        .remove_youtube_channel_by_url(&data.channel_name, &data.channel_url, data.user_id)
+        .await?;
 
     Ok(Json(serde_json::json!({ "success": true })))
 }
@@ -3338,9 +4069,15 @@ pub async fn stream_episode(
     State(state): State<crate::AppState>,
     Path(episode_id): Path<i32>,
     Query(query): Query<StreamQuery>,
+    headers: HeaderMap,
+    method: axum::http::Method,
 ) -> Result<axum::response::Response, AppError> {
     let api_key = &query.api_key;
-    info!("Stream request for episode {} with api_key {} and user_id {}", episode_id, api_key, query.user_id);
+    tracing::debug!(
+        "Stream request for episode {} (user_id {})",
+        episode_id,
+        query.user_id
+    );
 
     // Try RSS key validation FIRST (RSS keys are used in RSS feeds for streaming)
     let mut is_valid = false;
@@ -3350,9 +4087,26 @@ pub async fn stream_episode(
     debug!("Trying RSS key validation first");
     match state.db_pool.get_rss_key_if_valid(api_key, None).await {
         Ok(Some(rss_info)) => {
-            info!("Valid RSS key for user {}", rss_info.user_id);
+            // An RSS key only ever streams its own user's files, and a podcast-scoped key
+            // only episodes from the podcasts it was issued for.
+            if rss_info.user_id != query.user_id {
+                return Err(AppError::forbidden(
+                    "You do not have permission to access this episode",
+                ));
+            }
+            if !rss_info.podcast_ids.contains(&-1) {
+                let is_youtube = query.source_type.as_deref() == Some("youtube");
+                let podcast_id = state
+                    .db_pool
+                    .get_podcast_id_from_episode(episode_id, query.user_id, is_youtube)
+                    .await?;
+                if !podcast_id.is_some_and(|id| rss_info.podcast_ids.contains(&id)) {
+                    return Err(AppError::forbidden(
+                        "This RSS key does not cover that episode",
+                    ));
+                }
+            }
             is_valid = true;
-            // Don't set key_user_id for RSS keys - they don't need permission checks
         }
         Ok(None) => {
             debug!("Not an RSS key, trying regular API key");
@@ -3365,8 +4119,8 @@ pub async fn stream_episode(
     // If not a valid RSS key, try regular API key validation
     if !is_valid {
         match validate_api_key(&state, api_key).await {
-            Ok(_) => {
-                info!("Valid API key");
+            Ok(false) => debug!("Not a valid API key either"),
+            Ok(true) => {
                 // Try to get user_id, but don't fail if it errors (might be cached RSS key)
                 match state.db_pool.get_user_id_from_api_key(api_key).await {
                     Ok(user_id) => {
@@ -3376,7 +4130,10 @@ pub async fn stream_episode(
                         key_user_id = Some(user_id);
                     }
                     Err(e) => {
-                        warn!("Failed to get user_id for API key (might be RSS key): {}", e);
+                        warn!(
+                            "Failed to get user_id for API key (might be RSS key): {}",
+                            e
+                        );
                     }
                 }
             }
@@ -3389,28 +4146,39 @@ pub async fn stream_episode(
     if !is_valid {
         return Err(AppError::unauthorized("Invalid API key or RSS key"));
     }
-    
+
     // For regular API keys (not RSS keys), check user permissions
     if let Some(user_id) = key_user_id {
         if user_id != query.user_id && !is_web_key {
-            return Err(AppError::forbidden("You do not have permission to access this episode"));
+            return Err(AppError::forbidden(
+                "You do not have permission to access this episode",
+            ));
         }
     }
-    // RSS keys don't need user permission checks - they can stream any episode
 
     // Choose which lookup to use based on source_type
     let mut file_path = if query.source_type.as_deref() == Some("youtube") {
         info!("Looking up YouTube video file path");
-        state.db_pool.get_youtube_video_location(episode_id, query.user_id).await?
+        state
+            .db_pool
+            .get_youtube_video_location(episode_id, query.user_id)
+            .await?
     } else {
         info!("Looking up regular episode file path");
-        state.db_pool.get_download_location(episode_id, query.user_id).await?
+        state
+            .db_pool
+            .get_download_location(episode_id, query.user_id)
+            .await?
     };
 
     // Fall back to local-media episodes, which are not recorded in DownloadedEpisodes.
     // Their episode URL is a local:// pseudo-URL pointing under /opt/pinepods/local-media.
     if file_path.is_none() {
-        if let Some(url) = state.db_pool.get_episode_url_for_stream(episode_id, query.user_id).await? {
+        if let Some(url) = state
+            .db_pool
+            .get_episode_url_for_stream(episode_id, query.user_id)
+            .await?
+        {
             if let Some(raw) = url.strip_prefix("local://") {
                 // validate_local_media_path canonicalizes and blocks path traversal outside the root
                 let resolved = crate::handlers::local_podcast::validate_local_media_path(raw)?;
@@ -3422,27 +4190,8 @@ pub async fn stream_episode(
 
     if let Some(path) = file_path {
         debug!("Found file at: {}", path);
-        
-        // Use tower_http's ServeFile for proper file serving with range support
-        use tower_http::services::ServeFile;
-        use tower::ServiceExt;
-        
-        let service = ServeFile::new(&path);
-        let request = axum::http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .body(axum::body::Body::empty())
-            .map_err(|e| AppError::external_error(&format!("Failed to build request: {}", e)))?;
-            
-        let response = service.oneshot(request).await
-            .map_err(|e| AppError::external_error(&format!("Failed to serve file: {}", e)))?;
-            
-        // Convert the response body to the expected type
-        let (parts, body) = response.into_parts();
-        let body = axum::body::Body::new(body);
-        let response = axum::response::Response::from_parts(parts, body);
-            
-        Ok(response)
+
+        super::media_stream::serve_episode_file(&path, method, &headers).await
     } else {
         Err(AppError::not_found("Episode not found or not downloaded"))
     }
@@ -3454,7 +4203,7 @@ pub async fn stream_episode(
     path = "/get_rss_key",
     tag = "podcasts",
     summary = "Get rss key",
-    params(UserIdQuery),
+    params(RssKeyQuery),
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
@@ -3464,10 +4213,10 @@ pub async fn stream_episode(
 pub async fn get_rss_key(
     State(state): State<crate::AppState>,
     headers: HeaderMap,
-    Query(query): Query<UserIdQuery>,
+    Query(query): Query<RssKeyQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check authorization - user can only get their own RSS key
     let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
@@ -3477,8 +4226,28 @@ pub async fn get_rss_key(
         return Err(AppError::forbidden("You can only get your own RSS key"));
     }
 
-    // Get or create RSS key for the user
-    let rss_key = state.db_pool.get_or_create_user_rss_key(query.user_id).await?;
+    // With a podcast_id, a key that only reads that podcast's feed; otherwise the user's key.
+    let rss_key = match query.podcast_id {
+        Some(podcast_id) => {
+            if !state
+                .db_pool
+                .verify_podcast_belongs_to_user(podcast_id, query.user_id)
+                .await?
+            {
+                return Err(AppError::not_found("Podcast not found"));
+            }
+            state
+                .db_pool
+                .get_or_create_podcast_rss_key(query.user_id, podcast_id)
+                .await?
+        }
+        None => {
+            state
+                .db_pool
+                .get_or_create_user_rss_key(query.user_id)
+                .await?
+        }
+    };
 
     Ok(Json(serde_json::json!({
         "rss_key": rss_key
@@ -3486,8 +4255,10 @@ pub async fn get_rss_key(
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
-pub struct UserIdQuery {
+pub struct RssKeyQuery {
     pub user_id: i32,
+    /// Return a key that only covers this podcast's feed.
+    pub podcast_id: Option<i32>,
 }
 
 // Query struct for get_podcast_details_dynamic
@@ -3537,42 +4308,93 @@ pub async fn get_podcast_details_dynamic(
     Query(query): Query<PodcastDetailsQuery>,
 ) -> Result<Json<ClickedFeedURLResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
+    let key_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if key_id != query.user_id {
+        return Err(AppError::forbidden(
+            "You can only view your own podcast details!",
+        ));
+    }
 
     if query.added {
         // Get podcast from database if already added
-        let podcast_id = state.db_pool.get_podcast_id_by_feed(query.user_id, &query.podcast_url, &query.podcast_title).await?;
-        let details = state.db_pool.get_podcast_details_raw(query.user_id, podcast_id).await?;
-        
+        let podcast_id = state
+            .db_pool
+            .get_podcast_id_by_feed(query.user_id, &query.podcast_url, &query.podcast_title)
+            .await?;
+        let details = state
+            .db_pool
+            .get_podcast_details_raw(query.user_id, podcast_id)
+            .await?;
+
         if let Some(details) = details {
             // Parse categories
-            let categories = if let Some(cats_str) = details.get("categories").and_then(|v| v.as_str()) {
-                if cats_str.starts_with('{') {
-                    serde_json::from_str(cats_str).unwrap_or_else(|_| serde_json::json!({}))
+            let categories =
+                if let Some(cats_str) = details.get("categories").and_then(|v| v.as_str()) {
+                    if cats_str.starts_with('{') {
+                        serde_json::from_str(cats_str).unwrap_or_else(|_| serde_json::json!({}))
+                    } else {
+                        let categories_dict: serde_json::Map<String, serde_json::Value> = cats_str
+                            .split(',')
+                            .enumerate()
+                            .map(|(i, cat)| {
+                                (
+                                    i.to_string(),
+                                    serde_json::Value::String(cat.trim().to_string()),
+                                )
+                            })
+                            .collect();
+                        serde_json::Value::Object(categories_dict)
+                    }
                 } else {
-                    let categories_dict: serde_json::Map<String, serde_json::Value> = cats_str
-                        .split(',')
-                        .enumerate()
-                        .map(|(i, cat)| (i.to_string(), serde_json::Value::String(cat.trim().to_string())))
-                        .collect();
-                    serde_json::Value::Object(categories_dict)
-                }
-            } else {
-                serde_json::json!({})
-            };
+                    serde_json::json!({})
+                };
 
             Ok(Json(ClickedFeedURLResponse {
                 podcastid: 0,
-                podcastname: details.get("podcastname").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                feedurl: details.get("feedurl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                description: details.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                author: details.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                artworkurl: details.get("artworkurl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                explicit: details.get("explicit").and_then(|v| v.as_bool()).unwrap_or(false),
-                episodecount: details.get("episodecount").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                podcastname: details
+                    .get("podcastname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                feedurl: details
+                    .get("feedurl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: details
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                author: details
+                    .get("author")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                artworkurl: details
+                    .get("artworkurl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                explicit: details
+                    .get("explicit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                episodecount: details
+                    .get("episodecount")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
                 categories,
-                websiteurl: details.get("websiteurl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                podcastindexid: details.get("podcastindexid").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                websiteurl: details
+                    .get("websiteurl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                podcastindexid: details
+                    .get("podcastindexid")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
                 is_youtube: details.get("isyoutubechannel").and_then(|v| v.as_bool()),
             }))
         } else {
@@ -3580,124 +4402,79 @@ pub async fn get_podcast_details_dynamic(
         }
     } else {
         // Get podcast values from feed if not added
-        let podcast_values = state.db_pool.get_podcast_values_from_feed(&query.podcast_url, query.user_id, query.display_only.unwrap_or(false)).await?;
-        
-        let categories = if let Some(cats_str) = podcast_values.get("categories").and_then(|v| v.as_str()) {
-            if cats_str.starts_with('{') {
-                serde_json::from_str(cats_str).unwrap_or_else(|_| serde_json::json!({}))
+        let podcast_values = state
+            .db_pool
+            .get_podcast_values_from_feed(
+                &query.podcast_url,
+                query.user_id,
+                query.display_only.unwrap_or(false),
+            )
+            .await?;
+
+        let categories =
+            if let Some(cats_str) = podcast_values.get("categories").and_then(|v| v.as_str()) {
+                if cats_str.starts_with('{') {
+                    serde_json::from_str(cats_str).unwrap_or_else(|_| serde_json::json!({}))
+                } else {
+                    let categories_dict: serde_json::Map<String, serde_json::Value> = cats_str
+                        .split(',')
+                        .enumerate()
+                        .map(|(i, cat)| {
+                            (
+                                i.to_string(),
+                                serde_json::Value::String(cat.trim().to_string()),
+                            )
+                        })
+                        .collect();
+                    serde_json::Value::Object(categories_dict)
+                }
             } else {
-                let categories_dict: serde_json::Map<String, serde_json::Value> = cats_str
-                    .split(',')
-                    .enumerate()
-                    .map(|(i, cat)| (i.to_string(), serde_json::Value::String(cat.trim().to_string())))
-                    .collect();
-                serde_json::Value::Object(categories_dict)
-            }
-        } else {
-            serde_json::json!({})
-        };
+                serde_json::json!({})
+            };
 
         Ok(Json(ClickedFeedURLResponse {
             podcastid: 0,
-            podcastname: podcast_values.get("pod_title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            feedurl: podcast_values.get("pod_feed_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            description: podcast_values.get("pod_description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            author: podcast_values.get("pod_author").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            artworkurl: podcast_values.get("pod_artwork").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            explicit: podcast_values.get("pod_explicit").and_then(|v| v.as_bool()).unwrap_or(false),
-            episodecount: podcast_values.get("pod_episode_count").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            podcastname: podcast_values
+                .get("pod_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            feedurl: podcast_values
+                .get("pod_feed_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            description: podcast_values
+                .get("pod_description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            author: podcast_values
+                .get("pod_author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            artworkurl: podcast_values
+                .get("pod_artwork")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            explicit: podcast_values
+                .get("pod_explicit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            episodecount: podcast_values
+                .get("pod_episode_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32,
             categories,
-            websiteurl: podcast_values.get("pod_website").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            websiteurl: podcast_values
+                .get("pod_website")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             podcastindexid: query.podcast_index_id,
             is_youtube: Some(false),
-        }))
-    }
-}
-
-// Query struct for podpeople host podcasts
-#[derive(Deserialize, utoipa::IntoParams)]
-pub struct HostPodcastsQuery {
-    pub hostname: String,
-}
-
-// Response struct for podpeople host podcasts
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PodPeopleResponse {
-    pub success: bool,
-    pub podcasts: Vec<serde_json::Value>,
-}
-
-// Get host podcasts from podpeople endpoint
-#[utoipa::path(
-    get,
-    path = "/podpeople/host_podcasts",
-    tag = "podcasts",
-    summary = "Get host podcasts",
-    params(HostPodcastsQuery),
-    security(("api_key" = [])),
-    responses(
-        (status = 200, description = "Success", body = PodPeopleResponse),
-        (status = 401, description = "Invalid or missing API key"),
-    ),
-)]
-pub async fn get_host_podcasts(
-    State(state): State<crate::AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HostPodcastsQuery>,
-) -> Result<Json<PodPeopleResponse>, AppError> {
-    let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
-
-    // Get people URL from config
-    let people_url = std::env::var("PEOPLE_API_URL").unwrap_or_else(|_| "https://people.pinepods.online".to_string());
-
-    // Make request to podpeople database (10s timeout)
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_default();
-    let response = client
-        .get(&format!("{}/api/host-search", people_url))
-        .query(&[("name", &query.hostname)])
-        .send()
-        .await
-        .map_err(|e| AppError::external_error(&format!("Failed to fetch from podpeople: {}", e)))?;
-
-    if response.status().is_success() {
-        // /api/host-search returns an array of hosts, each with a `podcasts` array. Flatten into
-        // the {podcastid, podcastname, feedurl} shape this endpoint's consumers expect, deduped
-        // by feed URL.
-        let hosts: Vec<serde_json::Value> = response
-            .json()
-            .await
-            .map_err(|e| AppError::external_error(&format!("Failed to parse podpeople response: {}", e)))?;
-
-        let mut seen = std::collections::HashSet::new();
-        let mut podcasts = Vec::new();
-        for host in &hosts {
-            if let Some(host_podcasts) = host.get("podcasts").and_then(|v| v.as_array()) {
-                for podcast in host_podcasts {
-                    let feed_url = podcast.get("feedUrl").and_then(|v| v.as_str()).unwrap_or("");
-                    if feed_url.is_empty() || !seen.insert(feed_url.to_string()) {
-                        continue;
-                    }
-                    podcasts.push(serde_json::json!({
-                        "podcastid": podcast.get("podcastId").and_then(|v| v.as_i64()).unwrap_or(0),
-                        "podcastname": podcast.get("podcastTitle").and_then(|v| v.as_str()).unwrap_or(""),
-                        "feedurl": feed_url,
-                    }));
-                }
-            }
-        }
-
-        Ok(Json(PodPeopleResponse {
-            success: true,
-            podcasts,
-        }))
-    } else {
-        Ok(Json(PodPeopleResponse {
-            success: false,
-            podcasts: vec![],
         }))
     }
 }
@@ -3730,7 +4507,7 @@ pub async fn get_podpeople_discover(
     Query(query): Query<PodPeopleDiscoverQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Allowlist the upstream path so `kind` can't be used to hit arbitrary endpoints.
     let path = match query.kind.as_str() {
@@ -3741,8 +4518,14 @@ pub async fn get_podpeople_discover(
         _ => return Err(AppError::bad_request("Invalid discover kind")),
     };
 
-    let people_url = std::env::var("PEOPLE_API_URL")
-        .unwrap_or_else(|_| "https://people.pinepods.online".to_string());
+    if !state.config.api.people_enabled {
+        return Ok(Json(if path == "stats" {
+            serde_json::json!({})
+        } else {
+            serde_json::json!([])
+        }));
+    }
+    let people_url = crate::config::people_api_url();
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -3768,10 +4551,9 @@ pub async fn get_podpeople_discover(
         }));
     }
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::external_error(&format!("Failed to parse podpeople response: {}", e)))?;
+    let data: serde_json::Value = response.json().await.map_err(|e| {
+        AppError::external_error(&format!("Failed to parse podpeople response: {}", e))
+    })?;
 
     Ok(Json(data))
 }
@@ -3803,7 +4585,7 @@ pub async fn update_feed_cutoff_days(
     Json(data): Json<UpdateFeedCutoffDaysData>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
 
     // Check if the provided API key is the web key
     let is_web_key = state.db_pool.is_web_key(&api_key).await?;
@@ -3811,14 +4593,21 @@ pub async fn update_feed_cutoff_days(
 
     // Allow the action if the API key belongs to the user or it's the web API key
     if key_id == data.user_id || is_web_key {
-        let success = state.db_pool.update_feed_cutoff_days(data.podcast_id, data.user_id, data.feed_cutoff_days).await?;
+        let success = state
+            .db_pool
+            .update_feed_cutoff_days(data.podcast_id, data.user_id, data.feed_cutoff_days)
+            .await?;
         if success {
-            Ok(Json(serde_json::json!({"detail": "Feed cutoff days updated successfully!"})))
+            Ok(Json(
+                serde_json::json!({"detail": "Feed cutoff days updated successfully!"}),
+            ))
         } else {
             Err(AppError::bad_request("Error updating feed cutoff days"))
         }
     } else {
-        Err(AppError::forbidden("You can only modify settings of your own podcasts!"))
+        Err(AppError::forbidden(
+            "You can only modify settings of your own podcasts!",
+        ))
     }
 }
 
@@ -3847,14 +4636,63 @@ pub async fn fetch_podcast_feed(
     Query(query): Query<FetchPodcastFeedQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     // Parse feed and extract episodes using feed-rs (same logic as add_episodes but without DB insertion)
-    let episodes = state.db_pool.parse_feed_episodes(&query.podcast_feed, user_id).await
+    let episodes = state
+        .db_pool
+        .parse_feed_episodes(&query.podcast_feed, user_id)
+        .await
         .map_err(|e| AppError::external_error(&format!("Failed to parse podcast feed: {}", e)))?;
-    
+
     Ok(Json(serde_json::json!({ "episodes": episodes })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct RefreshPodcastDetailsRequest {
+    pub podcast_id: i32,
+    /// Also hand the details the user edited (name, artwork, ...) back to the feed.
+    #[serde(default)]
+    pub reset_edits: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/refresh_podcast_details",
+    tag = "podcasts",
+    summary = "Refresh a podcast's details from its feed",
+    description = "Reads the podcast's feed in full now, even if it looks unchanged, and updates its name, artwork, author, description, website and episodes. Details the user edited are kept unless `reset_edits` is set.",
+    request_body = RefreshPodcastDetailsRequest,
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = UpdatePodcastInfoResponse),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 404, description = "No such podcast"),
+    ),
+)]
+pub async fn refresh_podcast_details(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(request): Json<RefreshPodcastDetailsRequest>,
+) -> Result<Json<UpdatePodcastInfoResponse>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    require_valid_api_key(&state, &api_key).await?;
+    let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    if !crate::handlers::refresh::refresh_podcast_details(
+        &state,
+        user_id,
+        request.podcast_id,
+        request.reset_edits,
+    )
+    .await?
+    {
+        return Err(AppError::not_found("Podcast not found"));
+    }
+    Ok(Json(UpdatePodcastInfoResponse {
+        success: true,
+        message: "Podcast details refreshed".to_string(),
+    }))
 }
 
 // Handler for updating podcast basic info (URL, username, password)
@@ -3876,7 +4714,7 @@ pub async fn update_podcast_info(
     Json(request): Json<UpdatePodcastInfoRequest>,
 ) -> Result<Json<UpdatePodcastInfoResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -3887,37 +4725,67 @@ pub async fn update_podcast_info(
     let requesting_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     if !check_user_access(&state, &api_key, request.user_id).await? {
-        return Err(AppError::forbidden("You can only modify your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only modify your own podcasts!",
+        ));
     }
 
     if request.user_id != requesting_user_id {
-        return Err(AppError::forbidden("You can only modify your own podcasts!"));
+        return Err(AppError::forbidden(
+            "You can only modify your own podcasts!",
+        ));
     }
 
     // Validate that at least one field is being updated
-    if request.feed_url.is_none() && request.username.is_none() && request.password.is_none() 
-        && request.podcast_name.is_none() && request.description.is_none() && request.author.is_none()
-        && request.artwork_url.is_none() && request.website_url.is_none() && request.podcast_index_id.is_none() {
+    if request.feed_url.is_none()
+        && request.username.is_none()
+        && request.password.is_none()
+        && request.podcast_name.is_none()
+        && request.description.is_none()
+        && request.author.is_none()
+        && request.artwork_url.is_none()
+        && request.website_url.is_none()
+        && request.podcast_index_id.is_none()
+    {
         return Ok(Json(UpdatePodcastInfoResponse {
             success: false,
             message: "No fields provided to update".to_string(),
         }));
     }
 
+    // Details changed by hand stay as the user set them when the feed changes.
+    let edits: Vec<(&str, &str)> = [
+        ("podcastname", &request.podcast_name),
+        ("description", &request.description),
+        ("author", &request.author),
+        ("artworkurl", &request.artwork_url),
+        ("websiteurl", &request.website_url),
+    ]
+    .into_iter()
+    .filter_map(|(col, v)| v.as_deref().map(|v| (col, v)))
+    .collect();
+    state
+        .db_pool
+        .mark_metadata_edited(request.podcast_id, request.user_id, &edits)
+        .await?;
+
     // Update the podcast info
-    let success = state.db_pool.update_podcast_info(
-        request.podcast_id,
-        request.user_id,
-        request.feed_url,
-        request.username,
-        request.password,
-        request.podcast_name,
-        request.description,
-        request.author,
-        request.artwork_url,
-        request.website_url,
-        request.podcast_index_id,
-    ).await?;
+    let success = state
+        .db_pool
+        .update_podcast_info(
+            request.podcast_id,
+            request.user_id,
+            request.feed_url,
+            request.username,
+            request.password,
+            request.podcast_name,
+            request.description,
+            request.author,
+            request.artwork_url,
+            request.website_url,
+            request.podcast_index_id,
+        )
+        .await?;
 
     if success {
         Ok(Json(UpdatePodcastInfoResponse {
@@ -3976,7 +4844,7 @@ pub async fn merge_podcasts(
     Json(request): Json<MergePodcastsRequest>,
 ) -> Result<Json<MergePodcastsResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -4003,10 +4871,17 @@ pub async fn merge_podcasts(
     }
 
     // Perform the merge
-    match state.db_pool.merge_podcasts(primary_podcast_id, &request.secondary_podcast_ids, user_id).await {
+    match state
+        .db_pool
+        .merge_podcasts(primary_podcast_id, &request.secondary_podcast_ids, user_id)
+        .await
+    {
         Ok(()) => Ok(Json(MergePodcastsResponse {
             success: true,
-            message: format!("Successfully merged {} podcasts", request.secondary_podcast_ids.len()),
+            message: format!(
+                "Successfully merged {} podcasts",
+                request.secondary_podcast_ids.len()
+            ),
         })),
         Err(e) => Ok(Json(MergePodcastsResponse {
             success: false,
@@ -4034,7 +4909,7 @@ pub async fn unmerge_podcast(
     State(state): State<AppState>,
 ) -> Result<Json<UnmergePodcastResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -4045,7 +4920,11 @@ pub async fn unmerge_podcast(
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
     // Perform the unmerge
-    match state.db_pool.unmerge_podcast(primary_podcast_id, target_podcast_id, user_id).await {
+    match state
+        .db_pool
+        .unmerge_podcast(primary_podcast_id, target_podcast_id, user_id)
+        .await
+    {
         Ok(()) => Ok(Json(UnmergePodcastResponse {
             success: true,
             message: "Successfully unmerged podcast".to_string(),
@@ -4076,7 +4955,7 @@ pub async fn get_merged_podcasts(
     State(state): State<AppState>,
 ) -> Result<Json<MergedPodcastsResponse>, AppError> {
     let api_key = extract_api_key(&headers)?;
-    
+
     // Verify API key
     let is_valid = state.db_pool.verify_api_key(&api_key).await?;
     if !is_valid {
@@ -4086,14 +4965,11 @@ pub async fn get_merged_podcasts(
     // Get user ID from API key
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
 
-    // Check if user owns the podcast
-    if !check_user_access(&state, &api_key, user_id).await? {
-        return Err(AppError::forbidden("You can only access your own podcasts"));
-    }
+    crate::handlers::require_podcast_owner(&state, user_id, podcast_id).await?;
 
     // Get merged podcast IDs
     let merged_ids = state.db_pool.get_merged_podcast_ids(podcast_id).await?;
-    
+
     Ok(Json(MergedPodcastsResponse {
         merged_podcast_ids: merged_ids,
     }))
@@ -4119,7 +4995,9 @@ pub struct ProxySearchParams {
     security(("api_key" = [])),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
+        (status = 400, description = "Empty search"),
         (status = 401, description = "Invalid or missing API key"),
+        (status = 503, description = "The search service isn't reachable or answered with an error"),
     ),
 )]
 pub async fn proxy_search(
@@ -4133,9 +5011,13 @@ pub async fn proxy_search(
     if !is_valid {
         return Err(AppError::unauthorized("Invalid API key"));
     }
+    require_search(&state)?;
 
-    let search_api_url = std::env::var("SEARCH_API_URL")
-        .unwrap_or_else(|_| "https://search.pinepods.online/api/search".to_string());
+    if params.query.trim().is_empty() {
+        return Err(AppError::bad_request("Enter something to search for"));
+    }
+
+    let search_api_url = crate::config::search_api_url();
 
     // Forward params via reqwest's query builder so encoding is handled for us.
     let mut query_params: Vec<(&str, String)> = vec![
@@ -4151,30 +5033,67 @@ pub async fn proxy_search(
         .query(&query_params)
         .send()
         .await
-        .map_err(|e| AppError::external_error(&format!("Failed to call search service: {}", e)))?;
+        .map_err(|e| search_unreachable(&search_api_url, e))?;
 
     if !response.status().is_success() {
-        return Err(AppError::external_error(&format!(
-            "Search service error: {}",
-            response.status()
-        )));
+        return Err(search_failed(&search_api_url, response.status()));
     }
 
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::external_error(&format!("Failed to parse search response: {}", e)))?;
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        AppError::external_error(&format!("Failed to parse search response: {}", e))
+    })?;
 
     Ok(Json(body))
+}
+
+/// `SEARCH_ENABLED=false`: refuse before calling anything.
+fn require_search(state: &AppState) -> Result<(), AppError> {
+    if state.config.api.search_enabled {
+        Ok(())
+    } else {
+        Err(AppError::service_unavailable(
+            "Search is turned off on this server".to_string(),
+        ))
+    }
+}
+
+/// The search service didn't answer: a 503 naming it, so clients can say so.
+fn search_unreachable(url: &str, e: reqwest::Error) -> AppError {
+    tracing::warn!("Search service {} unreachable: {}", url, e);
+    AppError::service_unavailable(format!(
+        "The search service isn't reachable ({}): {}",
+        service_host(url),
+        e.without_url()
+    ))
+}
+
+/// The search service answered with an error status.
+fn search_failed(url: &str, status: reqwest::StatusCode) -> AppError {
+    tracing::warn!("Search service {} answered HTTP {}", url, status);
+    AppError::service_unavailable(format!(
+        "The search service ({}) answered with an error: HTTP {}",
+        service_host(url),
+        status.as_u16()
+    ))
+}
+
+fn service_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                u.port()
+                    .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
+            })
+        })
+        .unwrap_or_else(|| url.to_string())
 }
 
 // Derive a sibling search-service endpoint URL from SEARCH_API_URL, which by
 // convention ends in "/api/search" (e.g. https://search.pinepods.online/api/search).
 // Lets discovery calls (trending/categories) reuse the same internal host config.
 pub fn search_service_url(endpoint: &str) -> String {
-    let base = std::env::var("SEARCH_API_URL")
-        .unwrap_or_else(|_| "https://search.pinepods.online/api/search".to_string());
-    base.replace("/api/search", endpoint)
+    crate::config::search_api_url().replace("/api/search", endpoint)
 }
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]
@@ -4216,6 +5135,7 @@ pub async fn proxy_trending(
     if !is_valid {
         return Err(AppError::unauthorized("Invalid API key"));
     }
+    require_search(&state)?;
 
     let url = search_service_url("/api/trending");
 
@@ -4241,20 +5161,88 @@ pub async fn proxy_trending(
         .query(&query_params)
         .send()
         .await
-        .map_err(|e| AppError::external_error(&format!("Failed to call search service: {}", e)))?;
+        .map_err(|e| search_unreachable(&url, e))?;
 
     if !response.status().is_success() {
-        return Err(AppError::external_error(&format!(
-            "Search service error: {}",
-            response.status()
-        )));
+        return Err(search_failed(&url, response.status()));
     }
 
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::external_error(&format!("Failed to parse trending response: {}", e)))?;
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        AppError::external_error(&format!("Failed to parse trending response: {}", e))
+    })?;
 
+    Ok(Json(body))
+}
+
+#[derive(Deserialize, Debug, utoipa::IntoParams)]
+pub struct ProxyEpisodesParams {
+    /// Comma-separated PodcastIndex feed ids (at most 200).
+    pub feeds: String,
+    #[serde(default)]
+    pub max: Option<u32>,
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+// Proxy PodcastIndex /episodes/byfeedid for several feeds: their newest episodes, newest
+// first. Powers the Discover page's playable episode rows.
+#[utoipa::path(
+    get,
+    path = "/proxy_episodes",
+    tag = "podcasts",
+    summary = "Proxy recent episodes of several podcasts",
+    params(ProxyEpisodesParams),
+    security(("api_key" = [])),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 400, description = "No feed ids"),
+        (status = 401, description = "Invalid or missing API key"),
+        (status = 503, description = "The search service isn't reachable or answered with an error"),
+    ),
+)]
+pub async fn proxy_episodes(
+    Query(params): Query<ProxyEpisodesParams>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let api_key = extract_api_key(&headers)?;
+    if !state.db_pool.verify_api_key(&api_key).await? {
+        return Err(AppError::unauthorized("Invalid API key"));
+    }
+    require_search(&state)?;
+
+    let feeds: Vec<&str> = params
+        .feeds
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+        .take(200)
+        .collect();
+    if feeds.is_empty() {
+        return Err(AppError::bad_request("List one or more feed ids"));
+    }
+
+    let url = search_service_url("/api/episodes");
+    let mut query_params: Vec<(&str, String)> = vec![("feeds", feeds.join(","))];
+    if let Some(v) = params.max {
+        query_params.push(("max", v.min(200).to_string()));
+    }
+    if let Some(v) = params.since {
+        query_params.push(("since", v.to_string()));
+    }
+
+    let response = reqwest::Client::new()
+        .get(&url)
+        .query(&query_params)
+        .send()
+        .await
+        .map_err(|e| search_unreachable(&url, e))?;
+    if !response.status().is_success() {
+        return Err(search_failed(&url, response.status()));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        AppError::external_error(&format!("Failed to parse episodes response: {}", e))
+    })?;
     Ok(Json(body))
 }
 
@@ -4280,6 +5268,7 @@ pub async fn proxy_categories(
     if !is_valid {
         return Err(AppError::unauthorized("Invalid API key"));
     }
+    require_search(&state)?;
 
     let url = search_service_url("/api/categories");
 
@@ -4287,19 +5276,15 @@ pub async fn proxy_categories(
         .get(&url)
         .send()
         .await
-        .map_err(|e| AppError::external_error(&format!("Failed to call search service: {}", e)))?;
+        .map_err(|e| search_unreachable(&url, e))?;
 
     if !response.status().is_success() {
-        return Err(AppError::external_error(&format!(
-            "Search service error: {}",
-            response.status()
-        )));
+        return Err(search_failed(&url, response.status()));
     }
 
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::external_error(&format!("Failed to parse categories response: {}", e)))?;
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        AppError::external_error(&format!("Failed to parse categories response: {}", e))
+    })?;
 
     Ok(Json(body))
 }
@@ -4362,8 +5347,16 @@ pub async fn get_recommendations(
 
     // Best-effort cache write; a failure here shouldn't fail the request.
     if let Ok(json) = serde_json::to_string(&recs) {
-        if let Err(e) = state.db_pool.upsert_recommendation_cache(user_id, &json).await {
-            tracing::warn!("Failed to cache recommendations for user {}: {}", user_id, e);
+        if let Err(e) = state
+            .db_pool
+            .upsert_recommendation_cache(user_id, &json)
+            .await
+        {
+            tracing::warn!(
+                "Failed to cache recommendations for user {}: {}",
+                user_id,
+                e
+            );
         }
     }
 

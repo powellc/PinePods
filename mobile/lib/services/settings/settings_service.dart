@@ -84,6 +84,9 @@ abstract class SettingsService {
   bool get preferServerDownloadSource;
   set preferServerDownloadSource(bool value);
 
+  bool get pinepodsUseGravatar;
+  set pinepodsUseGravatar(bool value);
+
   /// Number of leading queue episodes to keep downloaded locally. 0 disables the
   /// feature.
   int get autoDownloadQueueCount;
@@ -93,6 +96,44 @@ abstract class SettingsService {
   /// episodes (two-way: add new, prune removed).
   bool get mirrorServerDownloads;
   set mirrorServerDownloads(bool value);
+
+  /// Remove device downloads older than this many days. 0 disables it.
+  int get deleteDownloadsAfterDays;
+  set deleteDownloadsAfterDays(int value);
+
+  /// Episode card play button style: ring, outline, bare or tinted.
+  String get playButtonStyle;
+  set playButtonStyle(String value);
+
+  /// Tint episode cards with a colour pulled from the podcast artwork.
+  bool get artworkAccentColors;
+  set artworkAccentColors(bool value);
+
+  /// When an episode ends, start the next one in the queue.
+  bool get autoPlayQueue;
+  set autoPlayQueue(bool value);
+
+  /// Android: pause (rather than lower the volume) when another app plays a
+  /// short sound such as a notification.
+  bool get pauseForInterruptions;
+  set pauseForInterruptions(bool value);
+
+  /// Start the last sleep timer again whenever playback starts. Off by default.
+  bool get keepSleepTimer;
+  set keepSleepTimer(bool value);
+
+  /// Limits [keepSleepTimer] to a time of day, as "fromMinutes-toMinutes"
+  /// (minutes after midnight; may wrap past midnight). Empty means any time.
+  String get sleepTimerWindow;
+  set sleepTimerWindow(String value);
+
+  /// The last sleep timer picked (see Sleep.encode); empty if none.
+  String get lastSleepTimer;
+  set lastSleepTimer(String value);
+
+  /// UI language code (e.g. en, pt-BR, zh-Hans); empty follows the device.
+  String get language;
+  set language(String value);
 
   Stream<String> get settingsListener;
 

@@ -3,17 +3,18 @@ use crate::components::gen_components::ImagePicker;
 use crate::components::gen_funcs::format_error_message;
 use crate::requests::setting_reqs::{
     call_add_local_podcast, call_add_local_podcast_artwork, call_detect_local_cover,
-    call_list_local_directories, call_refresh_local_podcast, LocalDirEntry,
+    call_list_local_directories, LocalDirEntry,
 };
 use web_sys::{FormData, HtmlInputElement, HtmlTextAreaElement};
 use yew::prelude::*;
+use crate::components::modal::Modal;
 use yewdux::prelude::*;
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 
 #[function_component(LocalPodcast)]
 pub fn local_podcast() -> Html {
     let (i18n, _) = use_translation();
-    let (state, dispatch) = use_store::<AppState>();
+    let (state, _dispatch) = use_store::<AppState>();
 
     let api_key = state.auth_details.as_ref().map(|ud| ud.api_key.clone());
     let user_id = state.user_details.as_ref().map(|ud| ud.UserID.clone());
@@ -24,10 +25,9 @@ pub fn local_podcast() -> Html {
     let description = use_state(|| "".to_string());
     let author = use_state(|| "".to_string());
     let explicit = use_state(|| false);
+    let auto_refresh = use_state(|| true);
     let artwork_file: UseStateHandle<Option<web_sys::File>> = use_state(|| None);
     let is_loading = use_state(|| false);
-    let added_podcast_id: UseStateHandle<Option<i32>> = use_state(|| None);
-    let is_refreshing = use_state(|| false);
     // Bumped after a successful add to force-remount the ImagePicker (clears its preview).
     let form_version = use_state(|| 0u32);
 
@@ -80,6 +80,13 @@ pub fn local_podcast() -> Html {
         let explicit = explicit.clone();
         Callback::from(move |_: MouseEvent| {
             explicit.set(!*explicit);
+        })
+    };
+
+    let toggle_auto_refresh = {
+        let auto_refresh = auto_refresh.clone();
+        Callback::from(move |_: MouseEvent| {
+            auto_refresh.set(!*auto_refresh);
         })
     };
 
@@ -208,9 +215,9 @@ pub fn local_podcast() -> Html {
         let description = description.clone();
         let author = author.clone();
         let explicit = explicit.clone();
+        let auto_refresh = auto_refresh.clone();
         let artwork_file = artwork_file.clone();
         let is_loading = is_loading.clone();
-        let added_podcast_id = added_podcast_id.clone();
         let form_version = form_version.clone();
         let detected_cover_url = detected_cover_url.clone();
         let success_msg = i18n.t("local_podcast.podcast_added").to_string();
@@ -225,9 +232,9 @@ pub fn local_podcast() -> Html {
             let description_opt = if description.is_empty() { None } else { Some((*description).clone()) };
             let author_opt = if author.is_empty() { None } else { Some((*author).clone()) };
             let explicit_val = *explicit;
+            let auto_refresh_val = *auto_refresh;
             let artwork_file = artwork_file.clone();
             let is_loading = is_loading.clone();
-            let added_podcast_id = added_podcast_id.clone();
             let success_msg = success_msg.clone();
             let error_prefix = error_prefix.clone();
             // Handles for resetting the form after a successful add
@@ -236,6 +243,7 @@ pub fn local_podcast() -> Html {
             let description = description.clone();
             let author = author.clone();
             let explicit_state = explicit.clone();
+            let auto_refresh_state = auto_refresh.clone();
             let form_version = form_version.clone();
             let detected_cover_url = detected_cover_url.clone();
 
@@ -257,13 +265,13 @@ pub fn local_podcast() -> Html {
                     description_opt,
                     author_opt,
                     Some(explicit_val),
+                    auto_refresh_val,
                     &api_key_str,
                 )
                 .await
                 {
                     Ok(podcast) => {
                         let podcast_id = podcast.podcastid;
-                        added_podcast_id.set(Some(podcast_id));
 
                         // Upload artwork if a file was selected
                         if let Some(file) = (*artwork_file).clone() {
@@ -290,6 +298,7 @@ pub fn local_podcast() -> Html {
                         description.set(String::new());
                         author.set(String::new());
                         explicit_state.set(false);
+                        auto_refresh_state.set(true);
                         artwork_file.set(None);
                         detected_cover_url.set(None);
                         form_version.set(*form_version + 1);
@@ -302,53 +311,6 @@ pub fn local_podcast() -> Html {
                     }
                 }
                 is_loading.set(false);
-            });
-        })
-    };
-
-    let refresh_podcast_cb = {
-        let api_key = api_key.clone().unwrap_or_default();
-        let server_name = server_name.clone().unwrap_or_default();
-        let user_id = user_id.clone();
-        let added_podcast_id = added_podcast_id.clone();
-        let dispatch = dispatch.clone();
-        let is_refreshing = is_refreshing.clone();
-
-        Callback::from(move |_| {
-            let podcast_id = match *added_podcast_id {
-                Some(id) => id,
-                None => return,
-            };
-            let api_key = api_key.clone();
-            let server_name = server_name.clone();
-            let user_id_val = user_id.clone().unwrap_or_default();
-            let _dispatch = dispatch.clone();
-            let is_refreshing = is_refreshing.clone();
-
-            is_refreshing.set(true);
-            wasm_bindgen_futures::spawn_local(async move {
-                match call_refresh_local_podcast(
-                    &server_name,
-                    user_id_val,
-                    podcast_id,
-                    &api_key.unwrap_or_default(),
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let count = result["new_episodes"].as_i64().unwrap_or(0);
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.info_message = Some(format!("Refresh complete: {} new episode(s) added", count));
-                        });
-                    }
-                    Err(e) => {
-                        let formatted = format_error_message(&e.to_string());
-                        Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                            state.error_message = Some(format!("Failed to refresh: {}", formatted));
-                        });
-                    }
-                }
-                is_refreshing.set(false);
             });
         })
     };
@@ -432,6 +394,23 @@ pub fn local_podcast() -> Html {
                 </div>
             </div>
             <div class="settings-row">
+                <div>
+                    <div class="settings-row-label">{i18n.t("local_podcast.auto_refresh_label")}</div>
+                    <div class="settings-row-desc">{i18n.t("local_podcast.auto_refresh_help")}</div>
+                </div>
+                <div class="settings-row-control">
+                    <label class="toggle">
+                        <input
+                            id="local_podcast_auto_refresh"
+                            type="checkbox"
+                            onclick={toggle_auto_refresh}
+                            checked={*auto_refresh}
+                        />
+                        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                    </label>
+                </div>
+            </div>
+            <div class="settings-row">
                 <div><div class="settings-row-label">{i18n.t("local_podcast.artwork_label")}</div></div>
                 <div class="settings-row-control">
                     <ImagePicker
@@ -460,105 +439,60 @@ pub fn local_podcast() -> Html {
                 </div>
             </div>
 
-            if added_podcast_id.is_some() {
-                <>
-                    <div class="settings-subsection-title">{i18n.t("local_podcast.refresh")}</div>
-                    <div class="settings-row">
-                        <div>
-                            <div class="settings-row-label">{i18n.t("local_podcast.refresh_button")}</div>
-                            <div class="settings-row-desc">{i18n.t("local_podcast.refresh_description")}</div>
-                        </div>
-                        <div class="settings-row-control">
-                            <button
-                                onclick={refresh_podcast_cb}
-                                class="btn btn-secondary"
-                                style="padding:6px 12px;"
-                                disabled={*is_refreshing}
-                            >
-                                <i class="ph ph-arrow-clockwise"></i>
-                                {i18n.t("local_podcast.refresh_button")}
-                            </button>
-                        </div>
-                    </div>
-                </>
-            }
-
             if *show_dir_browser {
-                <div
-                    class="fixed top-0 right-0 left-0 z-50 flex justify-center items-center w-full h-[calc(100%-1rem)] max-h-full bg-black bg-opacity-25"
-                    onclick={close_dir_browser.clone()}
-                >
-                    <div
-                        class="modal-container relative p-4 w-full max-w-lg max-h-full rounded-lg shadow"
-                        onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}
-                    >
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                            <h3 style="font-weight:600; margin:0;">{i18n.t("local_podcast.select_a_folder")}</h3>
-                            <button type="button" class="btn btn-ghost" onclick={close_dir_browser.clone()} style="padding:4px 8px;">
-                                <i class="ph ph-x"></i>
-                            </button>
-                        </div>
-
-                        <div class="settings-row-desc" style="margin-bottom:8px;">
-                            { format!("/opt/pinepods/local-media/{}", *browser_path) }
-                        </div>
-
-                        <div style="display:flex; gap:8px; margin-bottom:8px;">
+                <Modal
+                    title={i18n.t("local_podcast.select_a_folder")}
+                    subtitle={Some(AttrValue::from(format!("/opt/pinepods/local-media/{}", *browser_path)))}
+                    icon={Some(AttrValue::Static("ph-folder-open"))}
+                    on_close={{
+                        let show_dir_browser = show_dir_browser.clone();
+                        Callback::from(move |_: ()| show_dir_browser.set(false))
+                    }}
+                    footer={html! {
+                        <>
                             <button
                                 type="button"
-                                class="btn btn-secondary"
-                                style="padding:4px 10px;"
+                                class="pm-btn pm-btn--ghost pm-foot-start"
                                 onclick={go_up_dir}
                                 disabled={browser_path.is_empty()}
                             >
                                 <i class="ph ph-arrow-up"></i>
                                 {"Up"}
                             </button>
-                        </div>
-
-                        <div style="max-height:320px; overflow-y:auto; border:1px solid rgba(128,128,128,0.18); border-radius:8px;">
-                            if *browser_loading {
-                                <div style="padding:16px; text-align:center;">
-                                    <i class="ph ph-spinner animate-spin" style="font-size:20px;"></i>
-                                </div>
-                            } else if browser_entries.is_empty() {
-                                <div class="settings-row-desc" style="padding:16px; text-align:center;">
-                                    {i18n.t("local_podcast.no_subfolders")}
-                                </div>
-                            } else {
-                                { for browser_entries.iter().map(|entry| {
-                                    let nav = navigate_dir.clone();
-                                    let path = entry.path.clone();
-                                    let onclick = Callback::from(move |_: MouseEvent| nav.emit(path.clone()));
-                                    html! {
-                                        <div
-                                            onclick={onclick}
-                                            style="display:flex; justify-content:space-between; align-items:center; padding:10px 12px; cursor:pointer; border-bottom:1px solid rgba(128,128,128,0.12);"
-                                        >
-                                            <span style="display:flex; align-items:center; gap:8px; min-width:0;">
-                                                <i class="ph ph-folder" style="color:var(--text-secondary-color);"></i>
-                                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{&entry.name}</span>
-                                            </span>
-                                            <span class="settings-row-desc" style="white-space:nowrap; margin-left:12px;">
-                                                { format!("{} audio file{}", entry.audio_count, if entry.audio_count == 1 { "" } else { "s" }) }
-                                            </span>
-                                        </div>
-                                    }
-                                }) }
-                            }
-                        </div>
-
-                        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
-                            <button type="button" class="btn btn-ghost" onclick={close_dir_browser} style="padding:6px 12px;">
+                            <button type="button" class="pm-btn pm-btn--ghost" onclick={close_dir_browser}>
                                 {i18n.t("local_podcast.cancel")}
                             </button>
-                            <button type="button" class="btn btn-secondary" onclick={select_current_dir} style="padding:6px 12px;" disabled={browser_path.is_empty()}>
+                            <button type="button" class="pm-btn pm-btn--primary" onclick={select_current_dir} disabled={browser_path.is_empty()}>
                                 <i class="ph ph-check"></i>
                                 {i18n.t("local_podcast.select_this_folder")}
                             </button>
-                        </div>
+                        </>
+                    }}
+                >
+                    <div class="pm-list">
+                        if *browser_loading {
+                            <div class="pm-list-empty"><span class="pm-spinner"></span></div>
+                        } else if browser_entries.is_empty() {
+                            <div class="pm-list-empty">{i18n.t("local_podcast.no_subfolders")}</div>
+                        } else {
+                            { for browser_entries.iter().map(|entry| {
+                                let nav = navigate_dir.clone();
+                                let path = entry.path.clone();
+                                let onclick = Callback::from(move |_: MouseEvent| nav.emit(path.clone()));
+                                html! {
+                                    <button type="button" class="pm-list-item" {onclick}>
+                                        <i class="ph ph-folder"></i>
+                                        <span class="pm-list-text">{&entry.name}</span>
+                                        <span class="pm-list-meta">
+                                            { format!("{} audio file{}", entry.audio_count, if entry.audio_count == 1 { "" } else { "s" }) }
+                                        </span>
+                                        <i class="ph ph-caret-right pm-list-caret"></i>
+                                    </button>
+                                }
+                            }) }
+                        }
                     </div>
-                </div>
+                </Modal>
             }
         </>
     }

@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 use chrono;
 
+mod podping;
+
 #[derive(Deserialize)]
 struct SearchQuery {
     query: Option<String>,
@@ -30,6 +32,14 @@ struct TrendingQuery {
     cat: Option<String>,
     notcat: Option<String>,
     lang: Option<String>,
+    max: Option<u32>,
+    since: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct EpisodesQuery {
+    /// Comma-separated PodcastIndex feed ids (at most 200).
+    feeds: String,
     max: Option<u32>,
     since: Option<i64>,
 }
@@ -168,6 +178,9 @@ async fn search_handler(
     }
 
     let search_term = query.query.clone().unwrap_or_default();
+    if search_term.trim().is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({ "error": "empty search" }));
+    }
     let index = query.index.clone().unwrap_or_default().to_lowercase();
     let search_type = query.search_type.clone().unwrap_or_else(|| "term".to_string());
 
@@ -412,6 +425,51 @@ async fn trending_handler(
     handle_response(response).await
 }
 
+// Proxy PodcastIndex /episodes/byfeedid for several feeds at once: the newest episodes
+// across them, newest first. Powers the Discover page's playable episode rows.
+async fn episodes_handler(
+    query: web::Query<EpisodesQuery>,
+    hit_counters: web::Data<HitCounters>,
+) -> impl Responder {
+    hit_counters.increment_podcast_index();
+
+    let feeds: Vec<&str> = query
+        .feeds
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+        .take(200)
+        .collect();
+    if feeds.is_empty() {
+        return HttpResponse::BadRequest().body("feeds must list one or more feed ids");
+    }
+
+    let (api_key, api_secret) = match get_api_credentials() {
+        Ok(creds) => creds,
+        Err(response) => return response,
+    };
+    let headers = match create_auth_headers(&api_key, &api_secret) {
+        Ok(h) => h,
+        Err(response) => return response,
+    };
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("id", feeds.join(",")),
+        ("max", query.max.unwrap_or(40).min(200).to_string()),
+    ];
+    if let Some(since) = query.since {
+        params.push(("since", since.to_string()));
+    }
+
+    let response = reqwest::Client::new()
+        .get("https://api.podcastindex.org/api/1.0/episodes/byfeedid")
+        .query(&params)
+        .headers(headers)
+        .send()
+        .await;
+    handle_response(response).await
+}
+
 // Proxy PodcastIndex /categories/list (the canonical category taxonomy). Changes rarely;
 // callers cache it. Powers the Discover page's "Browse by category" chips.
 async fn categories_handler(hit_counters: web::Data<HitCounters>) -> impl Responder {
@@ -584,13 +642,18 @@ fn get_api_credentials() -> Result<(String, String), HttpResponse> {
     Ok((api_key, api_secret))
 }
 
+// Lowercase hex SHA-1, as PodcastIndex expects for the Authorization header.
+fn sha1_hex(input: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(input.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 fn create_auth_headers(api_key: &str, api_secret: &str) -> Result<HeaderMap, HttpResponse> {
     let epoch_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
     let data_to_hash = format!("{}{}{}", api_key, api_secret, epoch_time);
 
-    let mut hasher = Sha1::new();
-    hasher.update(data_to_hash.as_bytes());
-    let sha_1 = format!("{:x}", hasher.finalize());
+    let sha_1 = sha1_hex(&data_to_hash);
 
     let mut headers = HeaderMap::new();
     headers.insert("X-Auth-Date", HeaderValue::from_str(&epoch_time).unwrap_or_else(|e| {
@@ -646,6 +709,9 @@ async fn main() -> std::io::Result<()> {
     println!("Starting the Actix Web server with yt-dlp YouTube search");
 
     let hit_counters = web::Data::new(HitCounters::new());
+    let podping = podping::Podping::from_env();
+    podping.start();
+    let podping = web::Data::new(podping);
 
     HttpServer::new(move || {
         let cors = Cors::default()
@@ -657,15 +723,30 @@ async fn main() -> std::io::Result<()> {
 
         App::new()
             .app_data(hit_counters.clone())
+            .app_data(podping.clone())
             .wrap(cors)
+            .wrap(actix_web::middleware::Compress::default())
             .route("/api/search", web::get().to(search_handler))
             .route("/api/podcast", web::get().to(podcast_handler))
             .route("/api/trending", web::get().to(trending_handler))
             .route("/api/categories", web::get().to(categories_handler))
+            .route("/api/episodes", web::get().to(episodes_handler))
             .route("/api/youtube/channel", web::get().to(youtube_channel_handler))
             .route("/api/stats", web::get().to(stats_handler))
+            .route("/api/podping/updates", web::get().to(podping::updates_handler))
+            .route("/api/podping/status", web::get().to(podping::status_handler))
     })
     .bind("0.0.0.0:5000")?
     .run()
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha1_hex;
+
+    #[test]
+    fn sha1_hex_matches_known_digest() {
+        assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
 }

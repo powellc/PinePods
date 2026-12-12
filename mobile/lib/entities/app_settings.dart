@@ -4,6 +4,19 @@
 
 import 'package:pinepods_mobile/entities/search_providers.dart';
 
+/// Every bottom-bar page, in the default order.
+/// These are page ids, not display text; see bottomNavLabel.
+const List<String> defaultBottomBarOrder = [
+  'Home', 'Feed', 'Inbox', 'Saved', 'Podcasts', 'People', 'Downloads', 'History', 'Playlists', 'Search', // i18n-ignore
+];
+
+/// A saved bar order made usable: pages it doesn't know are dropped, and pages
+/// added since it was saved are appended, so updates don't hide new tabs.
+List<String> normalizeBottomBarOrder(List<String> saved) {
+  final known = saved.where(defaultBottomBarOrder.contains).toSet().toList();
+  return [...known, ...defaultBottomBarOrder.where((p) => !known.contains(p))];
+}
+
 class AppSettings {
   /// The current theme name.
   final String theme;
@@ -73,11 +86,39 @@ class AppSettings {
   /// exists, falling back to the original feed URL otherwise.
   final bool preferServerDownloadSource;
 
+  /// Whether to show the user's Gravatar. Mirrors the server setting; off by default.
+  final bool pinepodsUseGravatar;
+
   /// Number of leading queue episodes to keep downloaded locally (0 = disabled).
   final int autoDownloadQueueCount;
 
   /// Keep local downloads mirrored to the server's downloaded episodes.
   final bool mirrorServerDownloads;
+
+  /// Remove device downloads older than this many days (0 = never).
+  final int deleteDownloadsAfterDays;
+
+  /// Episode card play button style: ring, outline, bare or tinted.
+  final String playButtonStyle;
+
+  /// Tint episode cards with a colour pulled from the podcast artwork.
+  final bool artworkAccentColors;
+
+  /// When an episode ends, start the next one in the queue.
+  final bool autoPlayQueue;
+
+  /// Android: pause, rather than lower the volume, for another app's short sounds.
+  final bool pauseForInterruptions;
+
+  /// Start the last sleep timer again whenever playback starts.
+  final bool keepSleepTimer;
+
+  /// Time of day [keepSleepTimer] applies in, "fromMinutes-toMinutes"; empty
+  /// for any time.
+  final String sleepTimerWindow;
+
+  /// UI language code (e.g. en, pt-BR, zh-Hans); empty follows the device.
+  final String language;
 
   AppSettings({
     required this.theme,
@@ -104,12 +145,21 @@ class AppSettings {
     required this.bottomBarOrder,
     this.autoDownloadWifiOnly = true,
     this.preferServerDownloadSource = true,
+    this.pinepodsUseGravatar = false,
     this.autoDownloadQueueCount = 0,
     this.mirrorServerDownloads = false,
+    this.deleteDownloadsAfterDays = 0,
+    this.playButtonStyle = 'ring',
+    this.artworkAccentColors = true,
+    this.autoPlayQueue = true,
+    this.pauseForInterruptions = true,
+    this.keepSleepTimer = false,
+    this.sleepTimerWindow = '',
+    this.language = '',
   });
 
   AppSettings.sensibleDefaults()
-      : theme = 'Dark',
+      : theme = 'Dark', // i18n-ignore
         markDeletedEpisodesAsPlayed = false,
         deleteDownloadedPlayedEpisodes = false,
         storeDownloadsSDCard = false,
@@ -130,11 +180,20 @@ class AppSettings {
         pinepodsUserId = null,
         pinepodsUsername = null,
         pinepodsEmail = null,
-        bottomBarOrder = const ['Home', 'Feed', 'Saved', 'Podcasts', 'Downloads', 'History', 'Playlists', 'Search'],
+        bottomBarOrder = defaultBottomBarOrder,
         autoDownloadWifiOnly = true,
         preferServerDownloadSource = true,
+        pinepodsUseGravatar = false,
         autoDownloadQueueCount = 0,
-        mirrorServerDownloads = false;
+        mirrorServerDownloads = false,
+        deleteDownloadsAfterDays = 0,
+        playButtonStyle = 'ring',
+        artworkAccentColors = true,
+        autoPlayQueue = true,
+        pauseForInterruptions = true,
+        keepSleepTimer = false,
+        sleepTimerWindow = '',
+        language = '';
 
   AppSettings copyWith({
     String? theme,
@@ -161,8 +220,17 @@ class AppSettings {
     List<String>? bottomBarOrder,
     bool? autoDownloadWifiOnly,
     bool? preferServerDownloadSource,
+    bool? pinepodsUseGravatar,
     int? autoDownloadQueueCount,
     bool? mirrorServerDownloads,
+    int? deleteDownloadsAfterDays,
+    String? playButtonStyle,
+    bool? artworkAccentColors,
+    bool? autoPlayQueue,
+    bool? pauseForInterruptions,
+    bool? keepSleepTimer,
+    String? sleepTimerWindow,
+    String? language,
   }) =>
       AppSettings(
         theme: theme ?? this.theme,
@@ -189,7 +257,16 @@ class AppSettings {
         bottomBarOrder: bottomBarOrder ?? this.bottomBarOrder,
         autoDownloadWifiOnly: autoDownloadWifiOnly ?? this.autoDownloadWifiOnly,
         preferServerDownloadSource: preferServerDownloadSource ?? this.preferServerDownloadSource,
+        pinepodsUseGravatar: pinepodsUseGravatar ?? this.pinepodsUseGravatar,
         autoDownloadQueueCount: autoDownloadQueueCount ?? this.autoDownloadQueueCount,
         mirrorServerDownloads: mirrorServerDownloads ?? this.mirrorServerDownloads,
+        deleteDownloadsAfterDays: deleteDownloadsAfterDays ?? this.deleteDownloadsAfterDays,
+        playButtonStyle: playButtonStyle ?? this.playButtonStyle,
+        artworkAccentColors: artworkAccentColors ?? this.artworkAccentColors,
+        autoPlayQueue: autoPlayQueue ?? this.autoPlayQueue,
+        pauseForInterruptions: pauseForInterruptions ?? this.pauseForInterruptions,
+        keepSleepTimer: keepSleepTimer ?? this.keepSleepTimer,
+        sleepTimerWindow: sleepTimerWindow ?? this.sleepTimerWindow,
+        language: language ?? this.language,
       );
 }

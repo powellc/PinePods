@@ -6,7 +6,7 @@
     "license": {
       "name": "GPL-3.0-or-later"
     },
-    "version": "0.9.0"
+    "version": "0.9.2"
   },
   "servers": [
     {
@@ -726,6 +726,46 @@
         ]
       }
     },
+    "/api/data/ai_enabled": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Turn every AI feature on or off for the server (admin)",
+        "operationId": "set_ai_enabled",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Admin access required"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/ai_models": {
       "get": {
         "tags": [
@@ -961,8 +1001,14 @@
               "application/octet-stream": {}
             }
           },
+          "400": {
+            "description": "Incorrect database password"
+          },
           "401": {
             "description": "Invalid or missing API key"
+          },
+          "500": {
+            "description": "Database dump failed"
           }
         },
         "security": [
@@ -1197,6 +1243,52 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/bulk_transcribe_episodes": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Queue transcriptions for several episodes (AI sidecar)",
+        "operationId": "bulk_transcribe_episodes",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkTranscribeEpisodesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Queued; one task id per episode",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "No episodes given"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "An episode isn't one of the user's"
+          },
+          "503": {
+            "description": "AI service unavailable"
           }
         },
         "security": [
@@ -2489,6 +2581,84 @@
         ]
       }
     },
+    "/api/data/demo_session": {
+      "get": {
+        "tags": [
+          "demo"
+        ],
+        "summary": "Get my demo session",
+        "operationId": "get_demo_session",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoSessionInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "demo"
+        ],
+        "summary": "Start a demo session",
+        "operationId": "start_demo_session",
+        "responses": {
+          "200": {
+            "description": "A new demo account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoSession"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This server isn't a demo"
+          },
+          "429": {
+            "description": "Too many demos started from this address"
+          },
+          "503": {
+            "description": "The demo is full"
+          }
+        }
+      }
+    },
+    "/api/data/demo_status": {
+      "get": {
+        "tags": [
+          "demo"
+        ],
+        "summary": "Demo status",
+        "operationId": "demo_status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/data/detect_ads": {
       "post": {
         "tags": [
@@ -2986,33 +3156,6 @@
         ]
       }
     },
-    "/api/data/enable_disable_guest": {
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Enable disable guest",
-        "operationId": "enable_disable_guest",
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
-          }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
-      }
-    },
     "/api/data/enable_disable_self_service": {
       "post": {
         "tags": [
@@ -3223,6 +3366,69 @@
         ]
       }
     },
+    "/api/data/episode_transcript_export": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Download the generated transcript as SRT, WebVTT or plain text",
+        "operationId": "export_episode_transcript",
+        "parameters": [
+          {
+            "name": "episode_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "File format: srt, vtt or txt.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "File formats a generated transcript can be downloaded as.",
+              "enum": [
+                "srt",
+                "vtt",
+                "txt"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The transcript file",
+            "content": {
+              "text/plain": {}
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No finished transcript for this episode"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/extend_shared_link": {
       "put": {
         "tags": [
@@ -3251,6 +3457,212 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/feed_problems": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Feeds that keep failing",
+        "description": "The caller's podcasts whose last refresh failed (with the kind of error) and feeds a sync app subscribed to that couldn't be added.",
+        "operationId": "get_feed_problems",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedProblems"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/feed_problems/imports/{id}": {
+      "delete": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Dismiss a failed sync import",
+        "description": "Forgets the failed import without unsubscribing: the feed stays subscribed in the sync apps.",
+        "operationId": "dismiss_import",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such failed import"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/feed_problems/imports/{id}/remove": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Unsubscribe from a feed that couldn't be added",
+        "description": "Forgets the failed import and records an unsubscribe, so sync apps and the external sync server drop the feed too.",
+        "operationId": "remove_import",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such failed import"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/feed_problems/imports/{id}/retry": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Try adding a failed sync import again",
+        "description": "Starts the import now (also after Pinepods stopped retrying). It shows in the activity panel.",
+        "operationId": "retry_import",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such failed import"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/feed_problems/{podcast_id}/refresh": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Refresh a failing podcast now",
+        "description": "Refreshes one of the caller's podcasts straight away and returns its state afterwards: absent from `feeds` when it worked.",
+        "operationId": "refresh_failing_feed",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedProblems"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
           }
         },
         "security": [
@@ -3674,6 +4086,43 @@
         ]
       }
     },
+    "/api/data/get_auto_delete_on_complete": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Get delete-downloads-when-finished",
+        "operationId": "get_auto_delete_on_complete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GetAutoDeleteOnCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`enabled` and, for a podcast, whether it is `customized`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/get_auto_download_delete_days": {
       "post": {
         "tags": [
@@ -3789,6 +4238,49 @@
         ]
       }
     },
+    "/api/data/get_auto_queue_new_podcasts/{user_id}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get the auto-queue default for new subscriptions",
+        "operationId": "get_auto_queue_new_podcasts",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoQueueNewPodcastsSetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/get_auto_queue_status": {
       "post": {
         "tags": [
@@ -3892,16 +4384,8 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
           }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
+        }
       }
     },
     "/api/data/get_default_volume": {
@@ -4526,6 +5010,49 @@
         ]
       }
     },
+    "/api/data/get_podcast_count_display/{user_id}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get the Podcasts page episode count setting",
+        "operationId": "get_podcast_count_display",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastCountDisplaySetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/get_podcast_details": {
       "get": {
         "tags": [
@@ -4823,6 +5350,49 @@
         ]
       }
     },
+    "/api/data/get_queue_add_position/{user_id}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get the default Add to queue position",
+        "operationId": "get_queue_add_position",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueAddPositionSetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/get_queued_episodes": {
       "get": {
         "tags": [
@@ -4877,6 +5447,19 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "podcast_id",
+            "in": "query",
+            "description": "Return a key that only covers this podcast's feed.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int32"
             }
           }
@@ -4953,16 +5536,8 @@
                 "schema": {}
               }
             }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
           }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
+        }
       }
     },
     "/api/data/get_silence_trim": {
@@ -5233,6 +5808,17 @@
         ],
         "summary": "Get user language",
         "operationId": "get_user_language",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Success",
@@ -5343,35 +5929,6 @@
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
-          }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
-      }
-    },
-    "/api/data/guest_status": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Guest status",
-        "operationId": "guest_status",
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "boolean"
-                }
               }
             }
           },
@@ -5536,6 +6093,326 @@
         ]
       }
     },
+    "/api/data/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List the inbox",
+        "description": "Episodes of subscribed podcasts released in the last `days` days (see the inbox settings) that the user hasn't played, finished, queued, saved, downloaded or dismissed. Podcasts with their inbox turned off are left out. Newest first unless `sort=oldest`.",
+        "operationId": "get_inbox",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, at most 200 (default 50).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "label_id",
+            "in": "query",
+            "description": "Only episodes with this label.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            }
+          },
+          {
+            "name": "unlabeled",
+            "in": "query",
+            "description": "Only episodes without any label.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "podcast_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`newest` (default) or `oldest`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EpisodesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/inbox/clear": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Dismiss everything in the inbox",
+        "description": "With `podcast_id`, `label_id` or `unlabeled`, only what that filter shows.",
+        "operationId": "clear_inbox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearInboxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxChanged"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/inbox/count": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "How many episodes are in the inbox",
+        "operationId": "get_inbox_count",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxCount"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/inbox/dismiss": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Take episodes out of the inbox",
+        "operationId": "dismiss_inbox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxEpisodesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxChanged"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/inbox/restore": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Undo dismissing episodes",
+        "description": "They show in the inbox again if nothing else (a play, queue entry, save, ...) took them out.",
+        "operationId": "restore_inbox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxEpisodesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxChanged"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/inbox/settings": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Get the inbox settings",
+        "operationId": "get_inbox_settings",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Change the inbox settings",
+        "operationId": "set_inbox_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Days out of range"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/increment_listen_time/{user_id}": {
       "put": {
         "tags": [
@@ -5649,6 +6526,254 @@
         ]
       }
     },
+    "/api/data/labels": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List the user's episode labels",
+        "operationId": "list_labels",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EpisodeLabel"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Create an episode label",
+        "operationId": "create_label",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EpisodeLabel"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad name or color"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "409": {
+            "description": "A label with that name exists"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/labels/assignments": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Which labels are on which episodes",
+        "description": "Every label on every episode of the user's, for showing labels on episode lists.",
+        "operationId": "list_label_assignments",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LabelAssignment"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/labels/{label_id}": {
+      "put": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Rename or recolor an episode label",
+        "operationId": "update_label",
+        "parameters": [
+          {
+            "name": "label_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad name or color"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such label"
+          },
+          "409": {
+            "description": "A label with that name exists"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Delete an episode label",
+        "description": "Takes it off every episode. Smart playlists filtering on it stop doing so.",
+        "operationId": "delete_label",
+        "parameters": [
+          {
+            "name": "label_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such label"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/labels/{label_id}/episodes": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Put a label on episodes or take it off",
+        "operationId": "set_label_episodes",
+        "parameters": [
+          {
+            "name": "label_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabelEpisodesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxChanged"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such label, or an episode that isn't the user's"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/list_backup_files": {
       "post": {
         "tags": [
@@ -5741,6 +6866,76 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/listening_report": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Get a listening report",
+        "operationId": "get_listening_report",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "description": "First day of the period (`YYYY-MM-DD`, the user's timezone). With `end`; both omitted\nfor all time.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "description": "Last day of the period, inclusive.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListeningReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed or one-sided period"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's report"
           }
         },
         "security": [
@@ -6121,17 +7316,429 @@
         ]
       }
     },
-    "/api/data/person/episodes/{user_id}/{person_id}": {
-      "get": {
+    "/api/data/oidc_discovery": {
+      "post": {
         "tags": [
           "settings"
         ],
-        "summary": "Get person episodes",
-        "operationId": "get_person_episodes",
+        "summary": "Discover oidc provider endpoints",
+        "operationId": "discover_oidc_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcDiscoveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcDiscovery"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Discovery document could not be fetched or parsed"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/contribute": {
+      "post": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Add people to a podcast or episode",
+        "operationId": "contribute_people",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContributeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Everyone on the podcast or episode afterwards",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CreditedPerson"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected (PodPeopleDB's reason is in the message)"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Not one of your podcasts"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/episode/{episode_id}": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "People on an episode",
+        "operationId": "episode_people",
         "parameters": [
+          {
+            "name": "episode_id",
+            "in": "path",
+            "description": "Your episode id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The episode's own credits plus the show's regulars",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CreditedPerson"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Not one of your episodes"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/followed": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Followed people",
+        "operationId": "followed_people",
+        "responses": {
+          "200": {
+            "description": "People",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Person"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/lookup": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Find a person id",
+        "operationId": "lookup_person",
+        "parameters": [
+          {
+            "name": "podpeople_id",
+            "in": "query",
+            "description": "A PodPeopleDB person id (from search results).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "Or a name.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ \"person_id\": 12 }`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such person"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/podcast/{podcast_id}": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "People on a podcast",
+        "operationId": "podcast_people",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "description": "Your podcast id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Regulars in `people`, episode-only credits in `guests`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastCredits"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Not one of your podcasts"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/podcast/{podcast_id}/contribution_target": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Where added people go",
+        "operationId": "contribution_target",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "description": "Your podcast id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContributionTarget"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Not one of your podcasts"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/remove_local": {
+      "post": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Remove a person added on this server",
+        "operationId": "remove_local_person",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveLocalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Everyone on the podcast or episode afterwards",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CreditedPerson"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Not one of your podcasts"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/search": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Search people",
+        "operationId": "search_people",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PersonHit"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/people/{person_id}": {
+      "get": {
+        "tags": [
+          "people"
+        ],
+        "summary": "Person profile",
+        "operationId": "person_profile",
+        "parameters": [
+          {
+            "name": "person_id",
+            "in": "path",
+            "description": "PinePods person id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
           {
             "name": "limit",
             "in": "query",
+            "description": "Library episodes per page (default 50, max 200).",
             "required": false,
             "schema": {
               "type": [
@@ -6152,37 +7759,24 @@
               ],
               "format": "int64"
             }
-          },
-          {
-            "name": "user_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          {
-            "name": "person_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Profile",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PersonProfile"
+                }
               }
             }
           },
           "401": {
             "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Unknown person"
           }
         },
         "security": [
@@ -6192,143 +7786,18 @@
         ]
       }
     },
-    "/api/data/person/feed/{user_id}": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Get host feed",
-        "operationId": "get_host_feed",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "person_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "int32"
-            }
-          },
-          {
-            "name": "include_podcasts",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "user_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
-          }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
-      }
-    },
-    "/api/data/person/subscribe/{user_id}/{person_id}": {
+    "/api/data/people/{person_id}/follow": {
       "post": {
         "tags": [
-          "settings"
+          "people"
         ],
-        "summary": "Subscribe to person",
-        "operationId": "subscribe_to_person",
+        "summary": "Follow a person",
+        "operationId": "follow_person",
         "parameters": [
-          {
-            "name": "user_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
           {
             "name": "person_id",
             "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PersonSubscribeRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid or missing API key"
-          }
-        },
-        "security": [
-          {
-            "api_key": []
-          }
-        ]
-      }
-    },
-    "/api/data/person/subscriptions/{user_id}": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Get person subscriptions",
-        "operationId": "get_person_subscriptions",
-        "parameters": [
-          {
-            "name": "user_id",
-            "in": "path",
+            "description": "PinePods person id",
             "required": true,
             "schema": {
               "type": "integer",
@@ -6338,7 +7807,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Following",
             "content": {
               "application/json": {
                 "schema": {}
@@ -6347,6 +7816,9 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "Unknown person"
           }
         },
         "security": [
@@ -6354,28 +7826,18 @@
             "api_key": []
           }
         ]
-      }
-    },
-    "/api/data/person/unsubscribe/{user_id}/{person_id}": {
+      },
       "delete": {
         "tags": [
-          "settings"
+          "people"
         ],
-        "summary": "Unsubscribe from person",
-        "operationId": "unsubscribe_from_person",
+        "summary": "Unfollow a person",
+        "operationId": "unfollow_person",
         "parameters": [
-          {
-            "name": "user_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
           {
             "name": "person_id",
             "in": "path",
+            "description": "PinePods person id",
             "required": true,
             "schema": {
               "type": "integer",
@@ -6383,19 +7845,9 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PersonUnsubscribeRequest"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Not following",
             "content": {
               "application/json": {
                 "schema": {}
@@ -6514,6 +7966,43 @@
                 "schema": {
                   "$ref": "#/components/schemas/NotificationStatusResponse"
                 }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/podcast/set_auto_delete_on_complete": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Set or clear a podcast's delete-downloads-when-finished",
+        "operationId": "set_podcast_auto_delete_on_complete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAutoDeleteOnCompletePodcast"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -6713,6 +8202,239 @@
         ]
       }
     },
+    "/api/data/podcast/{podcast_id}/auto_refresh": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Whether a podcast refreshes automatically",
+        "operationId": "get_auto_refresh",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoRefresh"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Turn a podcast's automatic refreshes on or off",
+        "description": "Off: the scheduled refresh and Refresh all skip the podcast, and it leaves the feed problems list. Refreshing it on its own still works.",
+        "operationId": "set_auto_refresh",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoRefresh"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/podcast/{podcast_id}/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Whether a podcast's episodes show in the inbox",
+        "operationId": "get_podcast_inbox",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastInbox"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Show or hide a podcast's episodes in the inbox",
+        "operationId": "set_podcast_inbox",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PodcastInbox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastInbox"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/podcast/{podcast_id}/refresh": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Refresh one podcast now",
+        "description": "Checks the podcast for new episodes straight away: reads its feed or YouTube channel, or looks for new files in its local folder. Works whether or not its automatic refreshes are on.",
+        "operationId": "refresh_podcast",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastRefreshResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/podcast_download_summary/{user_id}": {
       "get": {
         "tags": [
@@ -6827,6 +8549,7 @@
           "podcasts"
         ],
         "summary": "Get podcast downloads paged",
+        "description": "One page of the user's downloaded episodes and videos. Pass podcast_id 0 for every podcast. `search` is split on whitespace and every word must match the title or podcast name. `filter` is all, unplayed, in_progress or completed; `sort_by` is date, downloaded, duration or title.",
         "operationId": "get_podcast_downloads_paged",
         "parameters": [
           {
@@ -6909,6 +8632,7 @@
           {
             "name": "podcast_id",
             "in": "path",
+            "description": "Podcast to list, or 0 for all",
             "required": true,
             "schema": {
               "type": "integer",
@@ -7013,6 +8737,7 @@
           {
             "name": "search",
             "in": "query",
+            "description": "Words (or \"quoted phrases\") that must each appear in the title or the description's text.\nEpisodes with them in the title come first.",
             "required": false,
             "schema": {
               "type": [
@@ -7104,33 +8829,36 @@
         ]
       }
     },
-    "/api/data/podpeople/host_podcasts": {
-      "get": {
+    "/api/data/progress": {
+      "post": {
         "tags": [
           "podcasts"
         ],
-        "summary": "Get host podcasts",
-        "operationId": "get_host_podcasts",
-        "parameters": [
-          {
-            "name": "hostname",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
+        "summary": "Record listening progress",
+        "operationId": "record_progress",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProgressRequest"
+              }
             }
-          }
-        ],
+          },
+          "required": true
+        },
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "The stored state of each episode after its update",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PodPeopleResponse"
+                  "$ref": "#/components/schemas/ProgressResponse"
                 }
               }
             }
+          },
+          "400": {
+            "description": "Too many updates in one request"
           },
           "401": {
             "description": "Invalid or missing API key"
@@ -7161,6 +8889,75 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/proxy_episodes": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Proxy recent episodes of several podcasts",
+        "operationId": "proxy_episodes",
+        "parameters": [
+          {
+            "name": "feeds",
+            "in": "query",
+            "description": "Comma-separated PodcastIndex feed ids (at most 200).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "No feed ids"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "503": {
+            "description": "The search service isn't reachable or answered with an error"
           }
         },
         "security": [
@@ -7215,8 +9012,14 @@
               }
             }
           },
+          "400": {
+            "description": "Empty search"
+          },
           "401": {
             "description": "Invalid or missing API key"
+          },
+          "503": {
+            "description": "The search service isn't reachable or answered with an error"
           }
         },
         "security": [
@@ -7657,6 +9460,49 @@
         ]
       }
     },
+    "/api/data/refresh_podcast_details": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Refresh a podcast's details from its feed",
+        "description": "Reads the podcast's feed in full now, even if it looks unchanged, and updates its name, artwork, author, description, website and episodes. Details the user edited are kept unless `reset_edits` is set.",
+        "operationId": "refresh_podcast_details",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshPodcastDetailsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatePodcastInfoResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such podcast"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/refresh_pods": {
       "get": {
         "tags": [
@@ -7727,7 +9573,7 @@
         "operationId": "remove_oidc_provider",
         "requestBody": {
           "content": {
-            "text/plain": {
+            "application/json": {
               "schema": {
                 "type": "integer",
                 "format": "int32"
@@ -8067,6 +9913,51 @@
         }
       }
     },
+    "/api/data/resolve_feed_episode": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Resolve an episode of any feed",
+        "operationId": "resolve_feed_episode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveFeedEpisodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveFeedEpisodeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Not your user"
+          },
+          "404": {
+            "description": "The feed has no such episode"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/restore_backup_file": {
       "post": {
         "tags": [
@@ -8307,6 +10198,61 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/rewind": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Get a Rewind",
+        "operationId": "get_rewind",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "description": "`YYYY` for a year, `YYYY-MM` for a month (the user's timezone).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Rewind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rewind"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed period"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's Rewind"
           }
         },
         "security": [
@@ -9236,6 +11182,71 @@
         ]
       }
     },
+    "/api/data/transcripts/search": {
+      "get": {
+        "tags": [
+          "episodes"
+        ],
+        "summary": "Search inside transcripts",
+        "operationId": "search_transcripts",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words, \"quoted phrases\" and -excluded words. Every word that isn't excluded must appear.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Episodes per page (default 20, at most 50).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching episodes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptSearchResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/update_auto_complete_seconds": {
       "put": {
         "tags": [
@@ -9264,6 +11275,48 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/update_auto_queue_new_podcasts": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Set the auto-queue default for new subscriptions",
+        "operationId": "update_auto_queue_new_podcasts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoQueueNewPodcastsSetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoQueueNewPodcastsSetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
           }
         },
         "security": [
@@ -9501,6 +11554,48 @@
         ]
       }
     },
+    "/api/data/update_podcast_count_display": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Set the Podcasts page episode count setting",
+        "operationId": "update_podcast_count_display",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PodcastCountDisplaySetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodcastCountDisplaySetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/update_podcast_index_id": {
       "post": {
         "tags": [
@@ -9568,6 +11663,124 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/update_queue_add_position": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Set the default Add to queue position",
+        "operationId": "update_queue_add_position",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueAddPositionSetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueAddPositionSetting"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Another user's setting"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/update_services": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Search service and Podping status",
+        "description": "Admin only. Checks that the search service answers and reports Podping: whether it's on, the relay's state and what this server did with its announcements.",
+        "operationId": "get_update_services",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateServices"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Not an admin"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/update_services/podping": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Turn Podping on or off",
+        "description": "Admin only. When on, Pinepods reads which feeds Podping announced from the relay and refreshes the ones it has right away. Only announcements are fetched; what this server subscribes to is never sent.",
+        "operationId": "set_podping",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPodping"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateServices"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Not an admin"
           }
         },
         "security": [
@@ -9679,6 +11892,54 @@
           },
           "401": {
             "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/update_youtube_video_filter": {
+      "post": {
+        "tags": [
+          "youtube"
+        ],
+        "summary": "Set a channel's video filter",
+        "operationId": "update_youtube_video_filter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateYouTubeVideoFilterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The filter as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YouTubeVideoFilter"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Negative lengths, shortest longer than longest, or title filter too long"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Not your podcast"
+          },
+          "404": {
+            "description": "No such YouTube channel"
           }
         },
         "security": [
@@ -10047,6 +12308,43 @@
         ]
       }
     },
+    "/api/data/user/set_auto_delete_on_complete": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Set delete-downloads-when-finished (user default)",
+        "operationId": "set_auto_delete_on_complete_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAutoDeleteOnCompleteUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/user/set_auto_download_delete_days": {
       "post": {
         "tags": [
@@ -10281,6 +12579,43 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SetThemeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/data/user/set_use_gravatar": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Set whether the user's Gravatar is shown",
+        "operationId": "set_use_gravatar",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetUseGravatar"
               }
             }
           },
@@ -10871,6 +13206,61 @@
         ]
       }
     },
+    "/api/data/youtube_video_filter": {
+      "get": {
+        "tags": [
+          "youtube"
+        ],
+        "summary": "Get a channel's video filter",
+        "operationId": "get_youtube_video_filter",
+        "parameters": [
+          {
+            "name": "podcast_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The filter; unset fields mean no limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YouTubeVideoFilter"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "Not your podcast"
+          },
+          "404": {
+            "description": "No such YouTube channel"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/ytdlp_settings": {
       "get": {
         "tags": [
@@ -11411,7 +13801,7 @@
         "tags": [
           "sync"
         ],
-        "summary": "Gpodder set default",
+        "summary": "Gpodder set default (no longer has an effect)",
         "operationId": "gpodder_set_default",
         "parameters": [
           {
@@ -11613,6 +14003,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "w",
+            "in": "query",
+            "description": "Return a thumbnail at most this many pixels wide (rounded up to one of a few fixed\nsizes, max 1024). Images already that small, or that can't be decoded, come back as-is.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -11623,6 +14027,568 @@
             }
           }
         }
+      }
+    },
+    "/api/sync/devices": {
+      "get": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Devices on the PinePods gpodder server",
+        "operationId": "list_devices",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SyncDeviceEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/devices/{device_id}": {
+      "put": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Rename a device",
+        "operationId": "rename_device",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty or too long name"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "PinePods' own device"
+          },
+          "404": {
+            "description": "No such device"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Remove a device",
+        "description": "Removes an app's device. Its history stays; the app gets a new device the next time it syncs.",
+        "operationId": "remove_device",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "403": {
+            "description": "PinePods' own device"
+          },
+          "404": {
+            "description": "No such device"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/notice": {
+      "delete": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Dismiss the sync settings notice",
+        "operationId": "dismiss_notice",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/run": {
+      "post": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Sync with the external server now",
+        "operationId": "run_sync",
+        "parameters": [
+          {
+            "name": "full",
+            "in": "query",
+            "description": "Full sync: pull everything again and send the whole library and listening state.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run finished (see success)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No external sync server is set up"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/server": {
+      "get": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "PinePods gpodder server settings",
+        "operationId": "get_server",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncServerInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Turn the PinePods gpodder server on or off",
+        "operationId": "put_server",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncServerInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/server/app-passwords": {
+      "get": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "List app passwords",
+        "operationId": "list_app_passwords",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AppPasswordEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Create an app password",
+        "description": "Creates a password for a gpodder app. The password is in this response only.",
+        "operationId": "create_app_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAppPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedAppPassword"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Label too long"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/server/app-passwords/{app_password_id}": {
+      "delete": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Revoke an app password",
+        "operationId": "revoke_app_password",
+        "parameters": [
+          {
+            "name": "app_password_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such app password"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/stats": {
+      "get": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Sync statistics",
+        "description": "Read from the sync log; no server is contacted.",
+        "operationId": "sync_stats",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncStats"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/target": {
+      "get": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "External sync server and its status",
+        "operationId": "get_target",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncTargetResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Set up the external sync server",
+        "operationId": "put_target",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetCredentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; the first sync is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveTargetResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid fields, or the server refused the credentials"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Remove the external sync server",
+        "operationId": "delete_target",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/sync/target/test": {
+      "post": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Test an external sync server",
+        "description": "Signs in with the given credentials (gpodder: and lists the devices) without saving anything or creating a device.",
+        "operationId": "test_target",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetCredentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Result of the test",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestTargetResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid fields"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
       }
     },
     "/api/tasks/active": {
@@ -11651,6 +14617,34 @@
           },
           "403": {
             "description": "API key does not belong to the requested user"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/tasks/clear_finished": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Clear finished tasks",
+        "description": "Removes every completed or failed task from the caller's activity list.",
+        "operationId": "clear_finished_tasks",
+        "responses": {
+          "200": {
+            "description": "Number of tasks removed",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing API key"
           }
         },
         "security": [
@@ -11739,6 +14733,84 @@
           },
           "403": {
             "description": "Task does not belong to the requesting user"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/cancel": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Cancel a queued task",
+        "description": "Cancels a task that is still waiting its turn, such as a queued transcription. Tasks already running can't be cancelled.",
+        "operationId": "cancel_task",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task cancelled"
+          },
+          "400": {
+            "description": "Task is not queued or can't be cancelled"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such task for this user"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/dismiss": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Dismiss a finished task",
+        "description": "Removes a completed or failed task from the caller's activity list.",
+        "operationId": "dismiss_task",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task removed"
+          },
+          "400": {
+            "description": "Task is still queued or running"
+          },
+          "401": {
+            "description": "Invalid or missing API key"
+          },
+          "404": {
+            "description": "No such task for this user"
           }
         },
         "security": [
@@ -11867,6 +14939,13 @@
               "boolean",
               "null"
             ]
+          },
+          "auto_refresh": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Check the folder for new files on the refresh schedule (default true)."
           }
         }
       },
@@ -11932,6 +15011,17 @@
           },
           "hash_pw": {
             "type": "string"
+          }
+        }
+      },
+      "AiEnabledRequest": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -12014,6 +15104,38 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "AppPasswordEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "label": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_used_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds; null if never used."
           }
         }
       },
@@ -12135,6 +15257,23 @@
           }
         }
       },
+      "AutoQueueNewPodcastsSetting": {
+        "type": "object",
+        "description": "Whether a podcast the user subscribes to starts with auto-queue on (#648).",
+        "required": [
+          "user_id",
+          "enabled"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "AutoQueueRequest": {
         "type": "object",
         "required": [
@@ -12181,6 +15320,18 @@
         "properties": {
           "auto_queue": {
             "type": "boolean"
+          }
+        }
+      },
+      "AutoRefresh": {
+        "type": "object",
+        "required": [
+          "auto_refresh"
+        ],
+        "properties": {
+          "auto_refresh": {
+            "type": "boolean",
+            "description": "The scheduled refresh and Refresh all check this podcast."
           }
         }
       },
@@ -12314,6 +15465,17 @@
               "boolean",
               "null"
             ]
+          },
+          "position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QueueAddPosition",
+                "description": "bulk_queue only: top or bottom; when absent, the user's default."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -12337,6 +15499,30 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "BulkTranscribeEpisodesRequest": {
+        "type": "object",
+        "required": [
+          "episode_ids",
+          "user_id"
+        ],
+        "properties": {
+          "episode_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Re-transcribe episodes that already have a transcript."
           }
         }
       },
@@ -12365,6 +15551,31 @@
           "podcast_id": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "ClearInboxRequest": {
+        "type": "object",
+        "properties": {
+          "podcast_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Only this podcast's episodes."
+          },
+          "label_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Only episodes with this label."
+          },
+          "unlabeled": {
+            "type": "boolean",
+            "description": "Only episodes without a label."
           }
         }
       },
@@ -12469,6 +15680,56 @@
               "boolean",
               "null"
             ]
+          }
+        }
+      },
+      "ClientStatus": {
+        "type": "object",
+        "description": "What this server's Podping client has done, for the admin settings.",
+        "required": [
+          "pings_seen",
+          "feeds_refreshed"
+        ],
+        "properties": {
+          "last_poll_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_success_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pings_seen": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Announcements seen since this server started.",
+            "minimum": 0
+          },
+          "feeds_refreshed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Feeds refreshed because of one.",
+            "minimum": 0
+          },
+          "last_refresh_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -12596,7 +15857,9 @@
           "proxy_port",
           "proxy_protocol",
           "reverse_proxy",
-          "people_url"
+          "people_url",
+          "search_enabled",
+          "people_enabled"
         ],
         "properties": {
           "api_url": {
@@ -12619,6 +15882,88 @@
           },
           "people_url": {
             "type": "string"
+          },
+          "search_enabled": {
+            "type": "boolean",
+            "description": "False with `SEARCH_ENABLED=false`: hide search and Discover; podcasts are added by feed URL."
+          },
+          "people_enabled": {
+            "type": "boolean",
+            "description": "False with `PEOPLE_ENABLED=false`: PodPeopleDB is off; people added stay on this server."
+          }
+        }
+      },
+      "ContributePerson": {
+        "type": "object",
+        "properties": {
+          "person_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A person PinePods already knows (from a credit or search result)."
+          },
+          "podpeople_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "A PodPeopleDB person (from search results)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Or just a name."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Defaults to \"host\" on a podcast and \"guest\" on an episode."
+          }
+        }
+      },
+      "ContributeRequest": {
+        "type": "object",
+        "required": [
+          "podcast_id",
+          "people"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "episode_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Credit these people on one episode instead of the whole show."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContributePerson"
+            }
+          }
+        }
+      },
+      "ContributionTarget": {
+        "type": "object",
+        "required": [
+          "shared"
+        ],
+        "properties": {
+          "shared": {
+            "type": "boolean",
+            "description": "True: people added go to PodPeopleDB. False: they stay on this server."
           }
         }
       },
@@ -12645,6 +15990,18 @@
               "type": "integer",
               "format": "int32"
             }
+          }
+        }
+      },
+      "CreateAppPasswordRequest": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it's for, e.g. \"AntennaPod on my phone\"."
           }
         }
       },
@@ -12932,17 +16289,21 @@
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "Minimum episode length in **minutes** (stored, and returned by get_playlists, in seconds)."
           },
           "max_duration": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "Maximum episode length in **minutes** (stored, and returned by get_playlists, in seconds)."
           },
           "sort_order": {
-            "type": "string"
+            "type": "string",
+            "description": "One of date_asc, date_desc, duration_asc, duration_desc, listen_progress, completion.",
+            "example": "date_desc"
           },
           "group_by_podcast": {
             "type": "boolean"
@@ -12956,6 +16317,17 @@
           },
           "icon_name": {
             "type": "string"
+          },
+          "label_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Only episodes with any of these labels (see `/api/data/labels`)."
           }
         }
       },
@@ -12972,6 +16344,111 @@
           "playlist_id": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "CreatedAppPassword": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "password"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "label": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "Shown this once; only a hash is stored."
+          }
+        }
+      },
+      "CreditedPerson": {
+        "type": "object",
+        "description": "A person as shown on a podcast or episode page.",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "roles",
+          "scope",
+          "episode_count",
+          "sources",
+          "verified",
+          "followed"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "PinePods person id (`Persons.PersonID`); use it for the person page and follows."
+          },
+          "podpeople_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "img": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "href": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string",
+            "description": "Most significant role (\"host\", \"co-host\", \"guest\", ...)."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every role this person has here, most significant first."
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "\"podcast\": credited on the show itself or a regular across its episodes.\n\"episodes\": credited only on some episodes. \"episode\": credited on this episode."
+          },
+          "episode_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Episodes of this podcast the person is credited on."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "\"feed\", \"podpeople\" and/or \"local\"."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "False when every credit is an unreviewed community submission."
+          },
+          "followed": {
+            "type": "boolean"
           }
         }
       },
@@ -13013,6 +16490,23 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "DaySeconds": {
+        "type": "object",
+        "required": [
+          "date",
+          "seconds"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "`YYYY-MM-DD`, local."
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -13117,6 +16611,64 @@
           }
         }
       },
+      "DemoSession": {
+        "type": "object",
+        "description": "A new demo account, as the login page receives it.",
+        "required": [
+          "user_id",
+          "username",
+          "api_key",
+          "expires_at"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "username": {
+            "type": "string"
+          },
+          "api_key": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the account is deleted, in seconds since 1970."
+          }
+        }
+      },
+      "DemoSessionInfo": {
+        "type": "object",
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the caller's demo account is deleted, in seconds since 1970; null for a normal account."
+          }
+        }
+      },
+      "DemoStatusResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "session_minutes"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether this server is a public demo."
+          },
+          "session_minutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long a demo account lives, in minutes."
+          }
+        }
+      },
       "DetectAdsRequest": {
         "type": "object",
         "required": [
@@ -13134,6 +16686,10 @@
           },
           "force": {
             "type": "boolean"
+          },
+          "download_first": {
+            "type": "boolean",
+            "description": "Download the episode to the server first (when it isn't) and detect ads on that copy, so\nad times match what the user plays."
           }
         }
       },
@@ -13382,8 +16938,8 @@
             "type": "string"
           },
           "server_port": {
-            "type": "integer",
-            "format": "int32"
+            "type": "string",
+            "example": "587"
           },
           "from_email": {
             "type": "string"
@@ -13395,8 +16951,7 @@
             "type": "string"
           },
           "auth_required": {
-            "type": "integer",
-            "format": "int32"
+            "type": "boolean"
           },
           "email_username": {
             "type": "string"
@@ -13583,6 +17138,32 @@
           }
         }
       },
+      "EpisodeLabel": {
+        "type": "object",
+        "required": [
+          "label_id",
+          "name",
+          "color",
+          "episode_count"
+        ],
+        "properties": {
+          "label_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "color": {
+            "type": "string"
+          },
+          "episode_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Episodes of the user's podcasts that have the label."
+          }
+        }
+      },
       "EpisodeMetadataRequest": {
         "type": "object",
         "required": [
@@ -13609,6 +17190,22 @@
               "boolean",
               "null"
             ]
+          }
+        }
+      },
+      "EpisodeRef": {
+        "type": "object",
+        "description": "One episode or YouTube video.",
+        "required": [
+          "episode_id"
+        ],
+        "properties": {
+          "episode_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "is_youtube": {
+            "type": "boolean"
           }
         }
       },
@@ -13647,6 +17244,164 @@
           }
         }
       },
+      "ExternalEpisode": {
+        "type": "object",
+        "description": "An episode from a show outside the user's library.",
+        "required": [
+          "episodeid",
+          "podcastid",
+          "podcastname",
+          "feedurl",
+          "episodetitle",
+          "episodepubdate",
+          "episodedescription",
+          "episodeartwork",
+          "episodeurl",
+          "episodeduration",
+          "completed",
+          "saved",
+          "queued",
+          "downloaded",
+          "is_youtube",
+          "is_video"
+        ],
+        "properties": {
+          "episodeid": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcastid": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcastname": {
+            "type": "string"
+          },
+          "feedurl": {
+            "type": "string"
+          },
+          "podcastindexid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "episodetitle": {
+            "type": "string"
+          },
+          "episodepubdate": {
+            "type": "string"
+          },
+          "episodedescription": {
+            "type": "string"
+          },
+          "episodeartwork": {
+            "type": "string"
+          },
+          "episodeurl": {
+            "type": "string"
+          },
+          "episodeduration": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "listenduration": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "downloaded": {
+            "type": "boolean"
+          },
+          "is_youtube": {
+            "type": "boolean"
+          },
+          "is_video": {
+            "type": "boolean"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FailingFeed": {
+        "type": "object",
+        "description": "One of the user's podcasts that's failing right now.",
+        "required": [
+          "podcast_id",
+          "name",
+          "feed_url",
+          "kind",
+          "failures",
+          "reported"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "feed_url": {
+            "type": "string"
+          },
+          "artwork": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FeedErrorKind"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last error, as the host or the parser reported it."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "failing_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_attempt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "reported": {
+            "type": "boolean",
+            "description": "Over the reporting threshold (and so reported)."
+          }
+        }
+      },
       "FavoriteStatusResponse": {
         "type": "object",
         "required": [
@@ -13680,6 +17435,41 @@
           }
         }
       },
+      "FeedErrorKind": {
+        "type": "string",
+        "enum": [
+          "gone",
+          "auth",
+          "not_feed",
+          "unreachable",
+          "server",
+          "throttled",
+          "other"
+        ]
+      },
+      "FeedProblems": {
+        "type": "object",
+        "required": [
+          "feeds",
+          "imports"
+        ],
+        "properties": {
+          "feeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailingFeed"
+            },
+            "description": "Podcasts whose last refresh failed, longest-failing first."
+          },
+          "imports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportFailure"
+            },
+            "description": "Feeds from sync apps that couldn't be added, oldest first."
+          }
+        }
+      },
       "FetchTranscriptRequest": {
         "type": "object",
         "required": [
@@ -13688,6 +17478,25 @@
         "properties": {
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "GetAutoDeleteOnCompleteRequest": {
+        "type": "object",
+        "required": [
+          "user_id"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcast_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -13947,6 +17756,61 @@
           }
         }
       },
+      "ImportFailure": {
+        "type": "object",
+        "required": [
+          "id",
+          "feed_url",
+          "source",
+          "kind",
+          "attempts",
+          "first_failed_at",
+          "last_attempt_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "feed_url": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the subscription came from: `client` (an app on the PinePods gpodder server) or\n`target` (the external sync server)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FeedErrorKind"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "first_failed_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_attempt_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "next_attempt_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`None`: Pinepods stopped retrying."
+          }
+        }
+      },
       "InAppNotification": {
         "type": "object",
         "description": "A durable, no-progress notification (\"message\"/\"alert\") shown in the Activity\ncenter's Messages / \"Needs attention\" sections. Distinct from a `TaskInfo`\n(which has progress and a lifecycle). Persisted per-user in Redis and streamed\nover the same task WebSocket. See the notification redesign plan.",
@@ -14024,6 +17888,59 @@
           }
         }
       },
+      "InboxChanged": {
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many episodes changed.",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCount": {
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "InboxEpisodesRequest": {
+        "type": "object",
+        "required": [
+          "episodes"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeRef"
+            }
+          }
+        }
+      },
+      "InboxSettings": {
+        "type": "object",
+        "required": [
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many days back the inbox reaches, 1 to 365 (default 30)."
+          }
+        }
+      },
       "InitRequest": {
         "type": "object",
         "required": [
@@ -14051,6 +17968,65 @@
           }
         }
       },
+      "LabelAssignment": {
+        "type": "object",
+        "required": [
+          "label_id",
+          "episode_id",
+          "is_youtube"
+        ],
+        "properties": {
+          "label_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "episode_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "is_youtube": {
+            "type": "boolean"
+          }
+        }
+      },
+      "LabelEpisodesRequest": {
+        "type": "object",
+        "required": [
+          "episodes",
+          "assigned"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeRef"
+            }
+          },
+          "assigned": {
+            "type": "boolean",
+            "description": "True puts the label on, false takes it off."
+          }
+        }
+      },
+      "LabelRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1 to 64 characters, unique per user ignoring case."
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of blue, green, yellow, orange, red, purple, pink, teal, gray (default blue)."
+          }
+        }
+      },
       "LanguageUpdateRequest": {
         "type": "object",
         "required": [
@@ -14069,6 +18045,204 @@
       },
       "ListBackupFilesRequest": {
         "type": "object"
+      },
+      "ListeningReport": {
+        "type": "object",
+        "required": [
+          "timezone",
+          "months",
+          "seconds",
+          "active_days",
+          "episodes",
+          "podcasts",
+          "finished",
+          "top_podcasts",
+          "top_episodes",
+          "top_categories",
+          "top_people",
+          "by_hour",
+          "by_dow",
+          "daily",
+          "by_month",
+          "longest_streak",
+          "sessions",
+          "time_saved",
+          "ad_heavy",
+          "by_client",
+          "downloaded_seconds"
+        ],
+        "properties": {
+          "start": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The period, inclusive (`YYYY-MM-DD`); null for all time."
+          },
+          "end": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "recorded_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first day in the listening record. Days and hours before it aren't known."
+          },
+          "months": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Months with listening in the record, newest first (`YYYY-MM`)."
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "active_days": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "episodes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "podcasts": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "finished": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "top_podcasts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportPodcast"
+            }
+          },
+          "top_episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportEpisode"
+            }
+          },
+          "top_categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NamedSeconds"
+            }
+          },
+          "top_people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportPerson"
+            }
+          },
+          "by_hour": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "by_dow": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Sunday first."
+          },
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DaySeconds"
+            }
+          },
+          "by_month": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MonthSeconds"
+            },
+            "description": "Each month of the period, when it spans more than one."
+          },
+          "biggest_day": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DaySeconds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "busiest_week": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DaySeconds",
+                "description": "The Monday-to-Sunday week with the most listening; `date` is its Monday."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "longest_streak": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "$ref": "#/components/schemas/SessionStats"
+          },
+          "average_speed": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Across the apps that report speed; null without any."
+          },
+          "time_saved": {
+            "$ref": "#/components/schemas/SavedStats"
+          },
+          "ad_heavy": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportPodcast"
+            },
+            "description": "Podcasts by ads skipped."
+          },
+          "by_client": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NamedSeconds"
+            },
+            "description": "`web`, `desktop`, `android`, `ios`, `sync` or `unknown`."
+          },
+          "downloaded_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Played from a file on the device."
+          },
+          "release_lag": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseLag"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
       },
       "LoginResponse": {
         "type": "object",
@@ -14197,6 +18371,44 @@
           }
         }
       },
+      "Moment": {
+        "type": "object",
+        "description": "A place in a transcript where the search terms were said.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "start": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seconds into the episode; null for transcripts without timings."
+          },
+          "text": {
+            "type": "string",
+            "description": "The words around the match."
+          }
+        }
+      },
+      "MonthSeconds": {
+        "type": "object",
+        "required": [
+          "month",
+          "seconds"
+        ],
+        "properties": {
+          "month": {
+            "type": "string",
+            "description": "`YYYY-MM`."
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "MsgSeverity": {
         "type": "string",
         "description": "Durable in-app notification severity. Mirrored on the frontend\n(`web/src/components/context.rs`). `warning`/`error` count toward the bell\nbadge; `info`/`success` do not.",
@@ -14206,6 +18418,22 @@
           "warning",
           "error"
         ]
+      },
+      "NamedSeconds": {
+        "type": "object",
+        "required": [
+          "name",
+          "seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "NextPlaylistEpisodeRequest": {
         "type": "object",
@@ -14438,6 +18666,13 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix seconds when this snapshot was last updated (server-stamped on write)."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Actions the device says it applies (from its `capabilities` connect\nparameter). Empty means it didn't say: assume the original action set."
           }
         }
       },
@@ -14457,6 +18692,56 @@
           "user_id": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "OidcDiscovery": {
+        "type": "object",
+        "description": "The parts of an OpenID Provider configuration document that PinePods uses.",
+        "required": [
+          "authorization_endpoint",
+          "token_endpoint",
+          "userinfo_endpoint"
+        ],
+        "properties": {
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorization_endpoint": {
+            "type": "string"
+          },
+          "token_endpoint": {
+            "type": "string"
+          },
+          "userinfo_endpoint": {
+            "type": "string"
+          },
+          "scopes_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "claims_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OidcDiscoveryRequest": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Issuer URL or full .well-known/openid-configuration URL"
           }
         }
       },
@@ -14560,34 +18845,177 @@
           }
         }
       },
-      "PersonSubscribeRequest": {
+      "Person": {
         "type": "object",
         "required": [
-          "person_name",
-          "person_img",
-          "podcast_id"
+          "id",
+          "name",
+          "followed"
         ],
         "properties": {
-          "person_name": {
-            "type": "string"
-          },
-          "person_img": {
-            "type": "string"
-          },
-          "podcast_id": {
+          "id": {
             "type": "integer",
             "format": "int32"
+          },
+          "podpeople_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "img": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "href": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "followed": {
+            "type": "boolean"
           }
         }
       },
-      "PersonUnsubscribeRequest": {
+      "PersonHit": {
         "type": "object",
         "required": [
-          "person_name"
+          "name",
+          "followed"
         ],
         "properties": {
-          "person_name": {
+          "person_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "PinePods person id, when this server already knows them."
+          },
+          "podpeople_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
             "type": "string"
+          },
+          "img": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "known_for": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A few podcasts they're known for, to tell namesakes apart."
+          },
+          "followed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PersonPodcast": {
+        "type": "object",
+        "description": "A podcast a person is credited on.",
+        "required": [
+          "podcastname",
+          "feedurl",
+          "roles",
+          "podcast_level",
+          "episode_count"
+        ],
+        "properties": {
+          "podcastid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The user's podcast id, or None for a show outside their library."
+          },
+          "podcastname": {
+            "type": "string"
+          },
+          "artworkurl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "feedurl": {
+            "type": "string"
+          },
+          "podcastindexid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "podcast_level": {
+            "type": "boolean"
+          },
+          "episode_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PersonProfile": {
+        "type": "object",
+        "required": [
+          "person",
+          "podcasts",
+          "episodes",
+          "external_episodes",
+          "refreshing"
+        ],
+        "properties": {
+          "person": {
+            "$ref": "#/components/schemas/Person"
+          },
+          "podcasts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonPodcast"
+            }
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Episode"
+            },
+            "description": "Library episodes the person is credited on (directly, or as a podcast's host), newest first."
+          },
+          "external_episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalEpisode"
+            },
+            "description": "Recent episodes from shows outside the library."
+          },
+          "refreshing": {
+            "type": "boolean",
+            "description": "True while the external episode list is being refreshed in the background."
           }
         }
       },
@@ -14657,19 +19085,50 @@
           }
         }
       },
-      "PodPeopleResponse": {
+      "PodcastCountDisplay": {
+        "type": "string",
+        "description": "Which episode count the Podcasts page shows for each podcast.",
+        "enum": [
+          "total",
+          "unplayed"
+        ]
+      },
+      "PodcastCountDisplaySetting": {
         "type": "object",
         "required": [
-          "success",
-          "podcasts"
+          "user_id",
+          "display"
         ],
         "properties": {
-          "success": {
-            "type": "boolean"
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
           },
-          "podcasts": {
+          "display": {
+            "$ref": "#/components/schemas/PodcastCountDisplay"
+          }
+        }
+      },
+      "PodcastCredits": {
+        "type": "object",
+        "required": [
+          "people",
+          "guests"
+        ],
+        "properties": {
+          "people": {
             "type": "array",
-            "items": {}
+            "items": {
+              "$ref": "#/components/schemas/CreditedPerson"
+            },
+            "description": "Hosts, co-hosts and anyone else credited on the show or appearing as a regular."
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CreditedPerson"
+            },
+            "description": "Guests and other episode-only credits, most frequent first."
           }
         }
       },
@@ -14697,6 +19156,11 @@
           "episode_count": {
             "type": "integer",
             "format": "int64"
+          },
+          "total_size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes on disk for this podcast's matching downloads (0 when sizes weren't recorded)."
           }
         }
       },
@@ -14783,6 +19247,14 @@
           },
           "is_video": {
             "type": "boolean"
+          },
+          "match_rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "With a search: 0 when every term is in the title, 1 when some are, 2 when it matched on\nthe description alone. Results come in this order. Absent without a search."
           }
         }
       },
@@ -14938,6 +19410,18 @@
           }
         }
       },
+      "PodcastInbox": {
+        "type": "object",
+        "required": [
+          "inbox"
+        ],
+        "properties": {
+          "inbox": {
+            "type": "boolean",
+            "description": "New episodes of the podcast show in the inbox."
+          }
+        }
+      },
       "PodcastListResponse": {
         "type": "object",
         "required": [
@@ -14969,6 +19453,33 @@
           }
         }
       },
+      "PodcastRefreshResult": {
+        "type": "object",
+        "required": [
+          "status",
+          "new_episodes"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`refreshed`, `throttled` (the feed's host asked Pinepods to wait) or `failed`."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong, when it failed."
+          },
+          "new_episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Episode"
+            },
+            "description": "The episodes it added. YouTube channels report none here; their videos show on the\npodcast's page."
+          }
+        }
+      },
       "PodcastResponse": {
         "type": "object",
         "required": [
@@ -14977,7 +19488,9 @@
           "feedurl",
           "explicit",
           "is_favorite",
-          "is_video"
+          "is_video",
+          "play_count",
+          "unplayed_count"
         ],
         "properties": {
           "podcastid": {
@@ -15048,6 +19561,27 @@
           },
           "is_video": {
             "type": "boolean"
+          },
+          "oldest_episode_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "newest_episode_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "play_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unplayed_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Episodes (and videos) of this podcast the user hasn't finished."
           }
         }
       },
@@ -15127,6 +19661,192 @@
           }
         }
       },
+      "PodpingInfo": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "relay_url",
+          "client"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "relay_url": {
+            "type": "string",
+            "description": "Where announcements are read from (`PINEPODS_PODPING_URL`, else the search service).\nEmpty when search is turned off and there's no relay of its own."
+          },
+          "relay": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The relay's own status (`following`: it keeps up with Hive), when it answered."
+          },
+          "relay_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the relay's status couldn't be read (e.g. a search service without the relay)."
+          },
+          "client": {
+            "$ref": "#/components/schemas/ClientStatus"
+          }
+        }
+      },
+      "ProgressRequest": {
+        "type": "object",
+        "required": [
+          "updates"
+        ],
+        "properties": {
+          "sent_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The client's clock when it sent this request, in unix milliseconds. Only its difference\nfrom each update's `at` is used, so the client's clock doesn't have to be right."
+          },
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app sending this: `web`, `desktop`, `android` or `ios`. Recorded with the listening\ntime for stats; anything else counts as unknown."
+          },
+          "updates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgressUpdate"
+            }
+          }
+        }
+      },
+      "ProgressResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgressResult"
+            }
+          }
+        }
+      },
+      "ProgressResult": {
+        "type": "object",
+        "description": "The stored state of the episode after the update.",
+        "required": [
+          "episode_id",
+          "is_youtube",
+          "found",
+          "applied",
+          "position",
+          "completed"
+        ],
+        "properties": {
+          "episode_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "is_youtube": {
+            "type": "boolean"
+          },
+          "found": {
+            "type": "boolean",
+            "description": "False when the episode isn't in the user's library (any more)."
+          },
+          "applied": {
+            "type": "boolean",
+            "description": "Whether this update's position became the stored one. False when a newer one was\nalready stored; `position` is then that newer one."
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the stored position was observed, in unix seconds on the server's clock."
+          }
+        }
+      },
+      "ProgressUpdate": {
+        "type": "object",
+        "required": [
+          "episode_id",
+          "position"
+        ],
+        "properties": {
+          "episode_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "is_youtube": {
+            "type": "boolean"
+          },
+          "position": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds into the episode."
+          },
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The client's clock when it observed this position, in unix milliseconds. Now if absent."
+          },
+          "listened": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds actually played since this client's previous report for the episode."
+          },
+          "duration": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The player's length for the episode in seconds, if it knows it."
+          },
+          "finished": {
+            "type": "boolean",
+            "description": "The episode was played to the end."
+          },
+          "speed_saved": {
+            "type": "number",
+            "format": "double",
+            "description": "Of the `listened` seconds: episode time gained by playing faster than 1x (negative when\nslower)."
+          },
+          "silence_skipped": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds of silence skipped since the previous report."
+          },
+          "ads_skipped": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds of ads skipped since the previous report."
+          },
+          "downloaded": {
+            "type": "boolean",
+            "description": "Played from a file on the device rather than streamed."
+          }
+        }
+      },
       "PublicOidcProviderResponse": {
         "type": "object",
         "required": [
@@ -15191,6 +19911,30 @@
           }
         }
       },
+      "QueueAddPosition": {
+        "type": "string",
+        "description": "Where Add to queue puts an episode: next in line (under whatever is playing) or last.",
+        "enum": [
+          "top",
+          "bottom"
+        ]
+      },
+      "QueueAddPositionSetting": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "position"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "position": {
+            "$ref": "#/components/schemas/QueueAddPosition"
+          }
+        }
+      },
       "QueuePodcastRequest": {
         "type": "object",
         "required": [
@@ -15210,13 +19954,24 @@
           "is_youtube": {
             "type": "boolean"
           },
+          "position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QueueAddPosition",
+                "description": "Top or bottom of the queue; when absent, the user's default (`get_queue_add_position`).\nIgnored by remove_queued_pod and queue_bump."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "playing_episode_id": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32",
-            "description": "Optional hint: the episode currently playing on the caller's device, so the\nserver can insert the new episode directly *under* it (\"play next\"). When\nabsent the episode is inserted at the top of the queue. Ignored by\nremove_queued_pod. The anchor may itself be a YouTube video, hence the\ncompanion `playing_is_youtube` flag for an unambiguous lookup."
+            "description": "Optional hint: the episode currently playing on the caller's device, so a\ntop add lands directly *under* it (\"play next\"). Without it the server uses\nthe user's active session, else the very top. The anchor may itself be a\nYouTube video, hence the companion `playing_is_youtube` flag."
           },
           "playing_is_youtube": {
             "type": [
@@ -15422,6 +20177,14 @@
           },
           "is_youtube": {
             "type": "boolean"
+          },
+          "episode_duration": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The player's duration for the episode in seconds, if it knows it. Stored when the feed\ngave none (new episodes beyond the newest few are inserted with duration 0)."
           }
         }
       },
@@ -15439,6 +20202,75 @@
           "podcast_id": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "RefreshPodcastDetailsRequest": {
+        "type": "object",
+        "required": [
+          "podcast_id"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "reset_edits": {
+            "type": "boolean",
+            "description": "Also hand the details the user edited (name, artwork, ...) back to the feed."
+          }
+        }
+      },
+      "ReleaseLag": {
+        "type": "object",
+        "description": "How soon after release episodes were first played.",
+        "required": [
+          "median_days",
+          "within_day",
+          "within_week",
+          "episodes"
+        ],
+        "properties": {
+          "median_days": {
+            "type": "number",
+            "format": "double"
+          },
+          "within_day": {
+            "type": "number",
+            "format": "double",
+            "description": "Share (0–1) first played within a day of release, and within a week."
+          },
+          "within_week": {
+            "type": "number",
+            "format": "double"
+          },
+          "episodes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RemoteDeviceEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "caption",
+          "type",
+          "subscriptions"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "caption": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "subscriptions": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -15460,6 +20292,31 @@
           },
           "category": {
             "type": "string"
+          }
+        }
+      },
+      "RemoveLocalRequest": {
+        "type": "object",
+        "required": [
+          "podcast_id",
+          "person_id"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "episode_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Remove the person from this episode instead of the whole show."
+          },
+          "person_id": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -15543,6 +20400,17 @@
           }
         }
       },
+      "RenameDeviceRequest": {
+        "type": "object",
+        "required": [
+          "caption"
+        ],
+        "properties": {
+          "caption": {
+            "type": "string"
+          }
+        }
+      },
       "ReorderQueueItem": {
         "type": "object",
         "description": "A single queue entry in a reorder request. Carries `is_youtube` so the server\ncan disambiguate a podcast `EpisodeID` from a YouTube `VideoID` that happen to\nshare the same integer (they come from independent autoincrement sequences).",
@@ -15596,6 +20464,107 @@
           }
         }
       },
+      "ReportEpisode": {
+        "type": "object",
+        "required": [
+          "is_youtube",
+          "title",
+          "podcast",
+          "artwork",
+          "seconds"
+        ],
+        "properties": {
+          "episode_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Null when its podcast is no longer in the library."
+          },
+          "is_youtube": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "podcast": {
+            "type": "string"
+          },
+          "artwork": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ReportPerson": {
+        "type": "object",
+        "required": [
+          "person_id",
+          "name",
+          "seconds",
+          "episodes"
+        ],
+        "properties": {
+          "person_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "episodes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ReportPodcast": {
+        "type": "object",
+        "required": [
+          "name",
+          "artwork",
+          "seconds",
+          "episodes"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Null when it is no longer in the library."
+          },
+          "name": {
+            "type": "string"
+          },
+          "artwork": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "episodes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ResetCodeRequest": {
         "type": "object",
         "required": [
@@ -15622,6 +20591,62 @@
           }
         }
       },
+      "ResolveFeedEpisodeRequest": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "feed_url",
+          "episode_url",
+          "episode_title"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "feed_url": {
+            "type": "string",
+            "description": "The podcast's feed address."
+          },
+          "episode_url": {
+            "type": "string",
+            "description": "The episode's audio address, as the feed lists it."
+          },
+          "episode_title": {
+            "type": "string"
+          },
+          "podcast_index_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The podcast's Podcast Index ID, when known."
+          }
+        }
+      },
+      "ResolveFeedEpisodeResponse": {
+        "type": "object",
+        "required": [
+          "episode_id",
+          "podcast_id",
+          "subscribed"
+        ],
+        "properties": {
+          "episode_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "subscribed": {
+            "type": "boolean",
+            "description": "Whether the user subscribes to the podcast."
+          }
+        }
+      },
       "RestoreBackupFileRequest": {
         "type": "object",
         "required": [
@@ -15630,6 +20655,139 @@
         "properties": {
           "backup_filename": {
             "type": "string"
+          }
+        }
+      },
+      "Rewind": {
+        "type": "object",
+        "description": "A Rewind: a month's or a year's listening told as a story.",
+        "required": [
+          "period",
+          "report",
+          "previous_seconds",
+          "new_podcasts",
+          "new_podcast_count"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "description": "`YYYY` or `YYYY-MM`."
+          },
+          "report": {
+            "$ref": "#/components/schemas/ListeningReport"
+          },
+          "previous_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Listening in the period before, for comparison."
+          },
+          "history_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the period starts before the listening log: listening before this day is counted\nfrom the history, which has totals and top lists but no days or times."
+          },
+          "first_play": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReportEpisode",
+                "description": "The first thing played in the period; null when part of it comes from the history."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "new_podcasts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportPodcast"
+            },
+            "description": "Podcasts first played in the period, most listened first."
+          },
+          "new_podcast_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RunResponse": {
+        "type": "object",
+        "required": [
+          "success"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error, when the run failed (also stored on the target)."
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunSummaryInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SyncTargetInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RunSummaryInfo": {
+        "type": "object",
+        "required": [
+          "full",
+          "subscriptions_queued",
+          "subscriptions_removed",
+          "subscriptions_pushed",
+          "actions_pulled",
+          "actions_applied",
+          "actions_pushed"
+        ],
+        "properties": {
+          "full": {
+            "type": "boolean"
+          },
+          "subscriptions_queued": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subscriptions_removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subscriptions_pushed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "actions_pulled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "actions_applied": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "actions_pushed": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -15689,6 +20847,24 @@
           },
           "is_youtube": {
             "type": "boolean"
+          }
+        }
+      },
+      "SaveTargetResponse": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/SyncTargetInfo"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The background task running the first (full) sync."
           }
         }
       },
@@ -15796,6 +20972,28 @@
           }
         }
       },
+      "SavedStats": {
+        "type": "object",
+        "required": [
+          "speed",
+          "silence",
+          "ads"
+        ],
+        "properties": {
+          "speed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "silence": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ads": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ScheduleBackupRequest": {
         "type": "object",
         "required": [
@@ -15862,6 +21060,41 @@
           "total": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "SearchServiceStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "url",
+          "reachable"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "False with `SEARCH_ENABLED=false`: the service is never called."
+          },
+          "url": {
+            "type": "string",
+            "description": "The search service's address (`SEARCH_API_URL` without its path)."
+          },
+          "reachable": {
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -16022,6 +21255,76 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "SessionStats": {
+        "type": "object",
+        "required": [
+          "count",
+          "average_seconds",
+          "longest_seconds"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "average_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "longest_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "longest_started_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the longest began, unix seconds."
+          }
+        }
+      },
+      "SetAutoDeleteOnCompletePodcast": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "podcast_id"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`null` goes back to the user's default."
+          }
+        }
+      },
+      "SetAutoDeleteOnCompleteUser": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "enabled"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -16212,6 +21515,28 @@
           }
         }
       },
+      "SetPodping": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetServerRequest": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "SetThemeRequest": {
         "type": "object",
         "required": [
@@ -16225,6 +21550,22 @@
           },
           "new_theme": {
             "type": "string"
+          }
+        }
+      },
+      "SetUseGravatar": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "enabled"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -16317,6 +21658,354 @@
               "string",
               "null"
             ]
+          },
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SuccessResponse": {
+        "type": "object",
+        "required": [
+          "success"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SyncActionEntry": {
+        "type": "object",
+        "required": [
+          "podcast",
+          "episode",
+          "action",
+          "timestamp",
+          "origin"
+        ],
+        "properties": {
+          "podcast": {
+            "type": "string"
+          },
+          "episode": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds (the action's own time)."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": "string",
+            "description": "`pinepods`, `client` (an app on the PinePods server) or `target` (the external server)."
+          }
+        }
+      },
+      "SyncDeviceEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "caption",
+          "type",
+          "protected"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string",
+            "description": "The id the app registered (what it addresses the device by)."
+          },
+          "caption": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "protected": {
+            "type": "boolean",
+            "description": "Pinepods' own device: can't be renamed or removed."
+          }
+        }
+      },
+      "SyncServerInfo": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "username",
+          "server_url",
+          "server_url_configured"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string",
+            "description": "The username to enter in apps."
+          },
+          "server_url": {
+            "type": "string",
+            "description": "The server URL to enter in apps."
+          },
+          "server_url_configured": {
+            "type": "boolean",
+            "description": "`server_url` comes from `PINEPODS_PUBLIC_URL`; otherwise it was guessed from the request\nand a client may prefer the URL it reached Pinepods at."
+          },
+          "notice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A notice for the settings page, e.g. `reenter_external`: the external sync server has to\nbe entered again."
+          }
+        }
+      },
+      "SyncStats": {
+        "type": "object",
+        "required": [
+          "server_enabled",
+          "subscriptions",
+          "devices",
+          "total_episode_actions",
+          "recent_episode_actions"
+        ],
+        "properties": {
+          "server_enabled": {
+            "type": "boolean"
+          },
+          "subscriptions": {
+            "type": "integer",
+            "description": "Podcasts shared with apps and the external server.",
+            "minimum": 0
+          },
+          "devices": {
+            "type": "integer",
+            "description": "Apps on the PinePods server (not counting Pinepods itself).",
+            "minimum": 0
+          },
+          "total_episode_actions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_change": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds: when the newest episode action was received."
+          },
+          "recent_episode_actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SyncActionEntry"
+            }
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SyncTargetQueue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SyncTargetInfo": {
+        "type": "object",
+        "required": [
+          "kind",
+          "url",
+          "username",
+          "enabled",
+          "needs_full_sync",
+          "consecutive_failures",
+          "in_backoff"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`gpodder` or `nextcloud`."
+          },
+          "url": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pinepods' device on a gpodder server."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "needs_full_sync": {
+            "type": "boolean",
+            "description": "The next run is a full sync (new server, or a full sync that hasn't succeeded yet)."
+          },
+          "last_attempt_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_success_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "in_backoff": {
+            "type": "boolean",
+            "description": "Automatic syncs are paused after failures until `retry_at`; \"Sync now\" still runs."
+          },
+          "retry_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          }
+        }
+      },
+      "SyncTargetQueue": {
+        "type": "object",
+        "required": [
+          "kind",
+          "url"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "last_success_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "pending_subscriptions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Changes waiting to be sent; null until the first sync has succeeded."
+          },
+          "pending_actions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "SyncTargetResponse": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SyncTargetInfo",
+                "description": "Null when no external sync server is set up."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "TargetCredentials": {
+        "type": "object",
+        "required": [
+          "kind",
+          "url",
+          "username"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`gpodder` or `nextcloud`."
+          },
+          "url": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Leave out to reuse the stored password of the same server and account."
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "gpodder only: the device Pinepods syncs as. Left out: keep the current one, or pick one."
           }
         }
       },
@@ -16418,6 +22107,13 @@
             ],
             "format": "int32",
             "description": "Total item count a grouped run is working through (for \"x of N\")."
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "API process running the task. A pending/running task whose process is gone\n(restart, crash) is failed on the next read instead of sitting there for days."
           }
         }
       },
@@ -16429,6 +22125,36 @@
           "SUCCESS",
           "FAILED"
         ]
+      },
+      "TestTargetResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "message",
+          "devices"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemoteDeviceEntry"
+            },
+            "description": "gpodder only: the account's devices."
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "gpodder only: the device Pinepods would sync as."
+          }
+        }
       },
       "TimeInfoResponse": {
         "type": "object",
@@ -16536,6 +22262,160 @@
           },
           "force": {
             "type": "boolean"
+          }
+        }
+      },
+      "TranscriptSearchEpisode": {
+        "type": "object",
+        "description": "An episode whose transcript matched, in the shape the episode lists use.",
+        "required": [
+          "podcastid",
+          "podcastname",
+          "artworkurl",
+          "author",
+          "feedurl",
+          "userid",
+          "episodeid",
+          "episodetitle",
+          "episodedescription",
+          "episodeurl",
+          "episodeartwork",
+          "episodepubdate",
+          "episodeduration",
+          "listenduration",
+          "completed",
+          "saved",
+          "queued",
+          "downloaded",
+          "is_youtube"
+        ],
+        "properties": {
+          "podcastid": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "podcastname": {
+            "type": "string"
+          },
+          "artworkurl": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "feedurl": {
+            "type": "string"
+          },
+          "userid": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "episodeid": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "episodetitle": {
+            "type": "string"
+          },
+          "episodedescription": {
+            "type": "string"
+          },
+          "episodeurl": {
+            "type": "string"
+          },
+          "episodeartwork": {
+            "type": "string"
+          },
+          "episodepubdate": {
+            "type": "string",
+            "description": "`YYYY-MM-DDTHH:MM:SS`, empty when unknown."
+          },
+          "episodeduration": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "listenduration": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "downloaded": {
+            "type": "boolean"
+          },
+          "is_youtube": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TranscriptSearchHit": {
+        "type": "object",
+        "required": [
+          "episode",
+          "source",
+          "mentions",
+          "moments"
+        ],
+        "properties": {
+          "episode": {
+            "$ref": "#/components/schemas/TranscriptSearchEpisode"
+          },
+          "source": {
+            "type": "string",
+            "description": "`generated` (made on this server) or `feed` (published by the podcast)."
+          },
+          "mentions": {
+            "type": "integer",
+            "description": "How many times the search terms appear in the transcript.",
+            "minimum": 0
+          },
+          "moments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Moment"
+            },
+            "description": "Where they appear, in order, close mentions merged."
+          }
+        }
+      },
+      "TranscriptSearchResponse": {
+        "type": "object",
+        "required": [
+          "results",
+          "total",
+          "terms",
+          "searchable_episodes"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptSearchHit"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching episodes in all pages."
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The words and phrases clients should highlight, lowercased."
+          },
+          "searchable_episodes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of your episodes have a searchable transcript."
           }
         }
       },
@@ -16757,17 +22637,21 @@
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "Minimum episode length in **minutes** (stored, and returned by get_playlists, in seconds)."
           },
           "max_duration": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "Maximum episode length in **minutes** (stored, and returned by get_playlists, in seconds)."
           },
           "sort_order": {
-            "type": "string"
+            "type": "string",
+            "description": "One of date_asc, date_desc, duration_asc, duration_desc, listen_progress, completion.",
+            "example": "date_desc"
           },
           "group_by_podcast": {
             "type": "boolean"
@@ -16781,6 +22665,17 @@
           },
           "icon_name": {
             "type": "string"
+          },
+          "label_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Only episodes with any of these labels (see `/api/data/labels`)."
           }
         }
       },
@@ -16904,6 +22799,21 @@
           }
         }
       },
+      "UpdateServices": {
+        "type": "object",
+        "required": [
+          "search",
+          "podping"
+        ],
+        "properties": {
+          "search": {
+            "$ref": "#/components/schemas/SearchServiceStatus"
+          },
+          "podping": {
+            "$ref": "#/components/schemas/PodpingInfo"
+          }
+        }
+      },
       "UpdateTimeFormatRequest": {
         "type": "object",
         "required": [
@@ -16937,6 +22847,46 @@
           }
         }
       },
+      "UpdateYouTubeVideoFilterRequest": {
+        "type": "object",
+        "required": [
+          "podcast_id",
+          "user_id"
+        ],
+        "properties": {
+          "podcast_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "user_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "min_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Shortest video to add, in minutes; empty or 0 for no limit."
+          },
+          "max_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Longest video to add, in minutes; empty or 0 for no limit."
+          },
+          "title_contains": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only add videos whose title contains this (any case); empty for all."
+          }
+        }
+      },
       "UserCategoriesResponse": {
         "type": "object",
         "required": [
@@ -16954,7 +22904,8 @@
       "UserDetails": {
         "type": "object",
         "required": [
-          "UserID"
+          "UserID",
+          "UseGravatar"
         ],
         "properties": {
           "UserID": {
@@ -16983,13 +22934,19 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Always null: the password hash is never sent to clients. Kept for response compatibility."
           },
           "Salt": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Always null; kept for response compatibility."
+          },
+          "UseGravatar": {
+            "type": "boolean",
+            "description": "Whether the clients show the user's Gravatar. Off by default."
           }
         }
       },
@@ -17160,6 +23117,35 @@
           }
         }
       },
+      "YouTubeVideoFilter": {
+        "type": "object",
+        "description": "Which new videos a channel subscription adds. `None` means no limit.",
+        "properties": {
+          "min_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Shortest video, in minutes."
+          },
+          "max_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Longest video, in minutes."
+          },
+          "title_contains": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Text the title must contain (any case)."
+          }
+        }
+      },
       "YtDlpSettingsUpdate": {
         "type": "object",
         "description": "Update payload from the settings page (only the two user-editable fields).",
@@ -17199,12 +23185,20 @@
       "description": "Podcast subscriptions, episodes, queue, and playback"
     },
     {
+      "name": "people",
+      "description": "Hosts and guests on podcasts and episodes, person pages, follows, and contributing to PodPeopleDB"
+    },
+    {
       "name": "episodes",
       "description": "Episode actions: download, save, share, bulk ops"
     },
     {
       "name": "playlists",
       "description": "Smart and manual playlists"
+    },
+    {
+      "name": "inbox",
+      "description": "The inbox of new episodes not dealt with yet, and episode labels"
     },
     {
       "name": "settings",

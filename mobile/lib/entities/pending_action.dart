@@ -1,5 +1,7 @@
 // lib/entities/pending_action.dart
 
+import 'package:pinepods_mobile/l10n/L.dart';
+
 /// The kind of server interaction a [PendingAction] represents.
 ///
 /// These map 1:1 onto the relevant PinepodsService calls so the offline queue
@@ -53,6 +55,44 @@ class PendingAction {
     return null;
   }
 
+  /// When a [recordPosition] action's position was observed.
+  DateTime get observedAt {
+    final at = payload['at'];
+    return at is int ? DateTime.fromMillisecondsSinceEpoch(at) : createdAt;
+  }
+
+  /// Seconds played that a [recordPosition] action still has to report.
+  double get listened {
+    final l = payload['listened'];
+    return l is num ? l.toDouble() : 0;
+  }
+
+  /// Seconds of episode gained by playing faster than 1x (negative when slower)
+  /// that a [recordPosition] action still has to report.
+  double get speedSaved => _seconds('speed_saved');
+
+  /// Seconds of silence skipped, still to report.
+  double get silenceSkipped => _seconds('silence_skipped');
+
+  /// Seconds of ads skipped, still to report.
+  double get adsSkipped => _seconds('ads_skipped');
+
+  /// Whether a [recordPosition] action's time was played from a file on the device.
+  bool get downloaded => payload['downloaded'] == true;
+
+  double _seconds(String key) {
+    final v = payload[key];
+    return v is num ? v.toDouble() : 0;
+  }
+
+  /// Whether a [recordPosition] action says the episode played to its end.
+  bool get finished => payload['finished'] == true;
+
+  double? get duration {
+    final d = payload['duration'];
+    return d is num ? d.toDouble() : null;
+  }
+
   Map<String, dynamic> toMap() {
     return <String, dynamic>{
       'type': type.name,
@@ -87,20 +127,21 @@ class PendingAction {
   String get description {
     switch (type) {
       case PendingActionType.recordPosition:
+        if (finished) return L.current.action_mark_completed;
         final p = position;
-        return p != null ? 'Save progress (${p.toInt()}s)' : 'Save progress';
+        return p != null ? L.current.action_save_progress_at(p.toInt()) : L.current.action_save_progress;
       case PendingActionType.markCompleted:
-        return 'Mark completed';
+        return L.current.action_mark_completed;
       case PendingActionType.markUncompleted:
-        return 'Mark not completed';
+        return L.current.action_mark_not_completed;
       case PendingActionType.saveEpisode:
-        return 'Save episode';
+        return L.current.action_save_episode;
       case PendingActionType.removeSaved:
-        return 'Remove saved episode';
+        return L.current.action_remove_saved;
       case PendingActionType.queue:
-        return 'Add to queue';
+        return L.current.action_add_to_queue;
       case PendingActionType.addHistory:
-        return 'Add to history';
+        return L.current.action_add_to_history;
     }
   }
 }

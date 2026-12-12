@@ -4,11 +4,16 @@
 
 import 'package:pinepods_mobile/bloc/podcast/podcast_bloc.dart';
 import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
+import 'package:pinepods_mobile/core/download_cleanup.dart';
 import 'package:pinepods_mobile/core/utils.dart';
 import 'package:pinepods_mobile/entities/app_settings.dart';
 import 'package:pinepods_mobile/l10n/L.dart';
+import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/ui/settings/episode_refresh.dart';
 import 'package:pinepods_mobile/ui/settings/search_provider.dart';
+import 'package:pinepods_mobile/ui/settings/queue_position_setting.dart';
+import 'package:pinepods_mobile/ui/settings/auto_queue_default_setting.dart';
+import 'package:pinepods_mobile/ui/settings/server_download_defaults.dart';
 import 'package:pinepods_mobile/ui/settings/settings_section_label.dart';
 import 'package:pinepods_mobile/ui/settings/bottom_bar_order.dart';
 import 'package:pinepods_mobile/ui/widgets/action_text.dart';
@@ -19,9 +24,14 @@ import 'package:pinepods_mobile/ui/themes.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:pinepods_mobile/ui/pinepods/labels.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_dialogs/flutter_dialogs.dart';
 import 'package:provider/provider.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/ui/utils/l10n_labels.dart';
+import 'package:pinepods_mobile/l10n/app_locale.dart';
+import 'package:pinepods_mobile/services/language/account_language.dart';
 
 /// This is the settings page and allows the user to select various
 /// options for the app.
@@ -59,6 +69,36 @@ class _SettingsState extends State<Settings> {
               SettingsDividerLabel(label: L.of(context)!.settings_personalisation_divider_label),
               const Divider(),
               MergeSemantics(
+                child: ListTile(
+                  leading: const Icon(PhosphorIconsRegular.globe),
+                  title: Text(L.of(context)!.language),
+                  trailing: DropdownButton<String>(
+                    value: appLanguages.containsKey(snapshot.data!.language) ? snapshot.data!.language : '',
+                    underline: Container(),
+                    items: [
+                      DropdownMenuItem(value: '', child: Text(L.of(context)!.language_system_default)),
+                      for (final entry in appLanguages.entries)
+                        DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) _setLanguage(settingsBloc, snapshot.data!, value);
+                    },
+                  ),
+                ),
+              ),
+              if (snapshot.data!.pinepodsUserId != null)
+                MergeSemantics(
+                  child: ListTile(
+                    leading: const Icon(PhosphorIconsRegular.userCircle),
+                    title: Text(L.of(context)!.show_my_gravatar),
+                    subtitle: Text(L.of(context)!.show_my_gravatar_description),
+                    trailing: Switch.adaptive(
+                      value: snapshot.data!.pinepodsUseGravatar,
+                      onChanged: (value) => _setUseGravatar(settingsBloc, snapshot.data!, value),
+                    ),
+                  ),
+                ),
+              MergeSemantics(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
                   child: Column(
@@ -78,7 +118,7 @@ class _SettingsState extends State<Settings> {
                       const SizedBox(height: 12),
                       Row(
                         children: [
-                          const Icon(Icons.palette, size: 20),
+                          const Icon(PhosphorIconsRegular.palette, size: 20),
                           const SizedBox(width: 12),
                           Expanded(
                             child: DropdownButton<String>(
@@ -126,6 +166,41 @@ class _SettingsState extends State<Settings> {
                   ),
                 ),
               ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(L.of(context)!.play_button_style, style: Theme.of(context).textTheme.titleMedium),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(value: 'ring', label: Text(L.of(context)!.play_button_ring), icon: const Icon(PhosphorIconsRegular.circleNotch)),
+                          ButtonSegment(value: 'outline', label: Text(L.of(context)!.play_button_outline), icon: const Icon(PhosphorIconsRegular.playCircle)),
+                          ButtonSegment(value: 'bare', label: Text(L.of(context)!.play_button_bare), icon: const Icon(PhosphorIconsFill.play)),
+                          ButtonSegment(value: 'tinted', label: Text(L.of(context)!.play_button_tinted), icon: const Icon(PhosphorIconsFill.playCircle)),
+                        ],
+                        selected: {snapshot.data!.playButtonStyle},
+                        onSelectionChanged: (s) => settingsBloc.setPlayButtonStyle(s.first),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              MergeSemantics(
+                child: ListTile(
+                  leading: const Icon(PhosphorIconsRegular.eyedropper),
+                  title: Text(L.of(context)!.artwork_colours),
+                  subtitle: Text(L.of(context)!.artwork_colours_description),
+                  trailing: Switch.adaptive(
+                    value: snapshot.data!.artworkAccentColors,
+                    onChanged: (value) => settingsBloc.setArtworkAccentColors(value),
+                  ),
+                ),
+              ),
               sdcard
                   ? MergeSemantics(
                       child: ListTile(
@@ -150,12 +225,12 @@ class _SettingsState extends State<Settings> {
                       height: 0,
                       width: 0,
                     ),
-              SettingsDividerLabel(label: 'Navigation'),
+              SettingsDividerLabel(label: L.of(context)!.settings_navigation),
               const Divider(),
               ListTile(
-                title: const Text('Reorganize Bottom Bar'),
-                subtitle: const Text('Customize the order of bottom navigation items'),
-                leading: const Icon(Icons.reorder),
+                title: Text(L.of(context)!.reorganize_bottom_bar),
+                subtitle: Text(L.of(context)!.reorganize_bottom_bar_description),
+                leading: const Icon(PhosphorIconsRegular.list),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -178,8 +253,8 @@ class _SettingsState extends State<Settings> {
               ),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.fast_forward),
-                  title: const Text('Fast-forward interval'),
+                  leading: const Icon(PhosphorIconsFill.fastForward),
+                  title: Text(L.of(context)!.fast_forward_interval),
                   trailing: _buildIntervalDropdown(
                     context: context,
                     value: snapshot.data!.fastForwardInterval,
@@ -190,8 +265,8 @@ class _SettingsState extends State<Settings> {
               ),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.fast_rewind),
-                  title: const Text('Rewind interval'),
+                  leading: const Icon(PhosphorIconsFill.rewind),
+                  title: Text(L.of(context)!.rewind_interval),
                   trailing: _buildIntervalDropdown(
                     context: context,
                     value: snapshot.data!.rewindInterval,
@@ -200,15 +275,50 @@ class _SettingsState extends State<Settings> {
                   ),
                 ),
               ),
+              MergeSemantics(
+                child: ListTile(
+                  leading: const Icon(PhosphorIconsRegular.skipForward),
+                  title: Text(L.of(context)!.auto_play_queue),
+                  subtitle: Text(L.of(context)!.auto_play_queue_description),
+                  trailing: Switch.adaptive(
+                    value: snapshot.data!.autoPlayQueue,
+                    onChanged: (value) => settingsBloc.setAutoPlayQueue(value),
+                  ),
+                ),
+              ),
+              if (defaultTargetPlatform == TargetPlatform.android)
+                MergeSemantics(
+                  child: ListTile(
+                    leading: const Icon(PhosphorIconsRegular.bellSimple),
+                    title: Text(L.of(context)!.pause_for_interruptions),
+                    subtitle: Text(L.of(context)!.pause_for_interruptions_description),
+                    trailing: Switch.adaptive(
+                      value: snapshot.data!.pauseForInterruptions,
+                      onChanged: (value) => settingsBloc.setPauseForInterruptions(value),
+                    ),
+                  ),
+                ),
+              const QueuePositionSetting(),
+              const AutoQueueDefaultSetting(),
+              ListTile(
+                leading: const Icon(PhosphorIconsRegular.tray),
+                title: Text(L.of(context)!.inbox_and_labels),
+                subtitle: Text(L.of(context)!.labels_description),
+                trailing: const Icon(PhosphorIconsRegular.caretRight, size: 16),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(builder: (context) => const InboxSettingsPage()),
+                ),
+              ),
               const SearchProviderWidget(),
-              SettingsDividerLabel(label: 'Download Management'),
+              SettingsDividerLabel(label: L.of(context)!.download_management),
               const Divider(),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.wifi),
-                  title: const Text('Auto-download on WiFi only'),
-                  subtitle: const Text(
-                      'Only run automatic downloads (auto-download, queue and mirror) while on WiFi'),
+                  leading: const Icon(PhosphorIconsRegular.wifiHigh),
+                  title: Text(L.of(context)!.auto_download_wifi_only),
+                  subtitle: Text(
+                      L.of(context)!.auto_download_wifi_only_description),
                   trailing: Switch.adaptive(
                     value: snapshot.data!.autoDownloadWifiOnly,
                     onChanged: (value) => setState(() => settingsBloc.setAutoDownloadWifiOnly(value)),
@@ -217,10 +327,10 @@ class _SettingsState extends State<Settings> {
               ),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.cloud_download),
-                  title: const Text('Prefer server download source'),
-                  subtitle: const Text(
-                      'Download from the server\'s copy when available, else the original feed'),
+                  leading: const Icon(PhosphorIconsFill.cloudArrowDown),
+                  title: Text(L.of(context)!.prefer_server_download_source),
+                  subtitle: Text(
+                      L.of(context)!.prefer_server_download_source_description),
                   trailing: Switch.adaptive(
                     value: snapshot.data!.preferServerDownloadSource,
                     onChanged: (value) => setState(() => settingsBloc.setPreferServerDownloadSource(value)),
@@ -229,9 +339,9 @@ class _SettingsState extends State<Settings> {
               ),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.playlist_add_check),
-                  title: const Text('Auto-download queued episodes'),
-                  subtitle: const Text('Keep the next N queued episodes downloaded'),
+                  leading: const Icon(PhosphorIconsRegular.listChecks),
+                  title: Text(L.of(context)!.auto_download_queued),
+                  subtitle: Text(L.of(context)!.auto_download_queued_description),
                   trailing: _buildCountDropdown(
                     context: context,
                     value: snapshot.data!.autoDownloadQueueCount,
@@ -242,22 +352,55 @@ class _SettingsState extends State<Settings> {
               ),
               MergeSemantics(
                 child: ListTile(
-                  leading: const Icon(Icons.sync),
-                  title: const Text('Mirror server downloads'),
-                  subtitle: const Text(
-                      'Keep this device in sync with the episodes downloaded on the server'),
+                  leading: const Icon(PhosphorIconsRegular.arrowsClockwise),
+                  title: Text(L.of(context)!.mirror_server_downloads),
+                  subtitle: Text(
+                      L.of(context)!.mirror_server_downloads_description),
                   trailing: Switch.adaptive(
                     value: snapshot.data!.mirrorServerDownloads,
                     onChanged: (value) => setState(() => settingsBloc.setMirrorServerDownloads(value)),
                   ),
                 ),
               ),
-              SettingsDividerLabel(label: 'Debug'),
+              MergeSemantics(
+                child: ListTile(
+                  leading: const Icon(PhosphorIconsRegular.checks),
+                  title: Text(L.of(context)!.delete_downloads_when_finished),
+                  subtitle: Text(
+                      L.of(context)!.delete_downloads_when_finished_description),
+                  trailing: Switch.adaptive(
+                    value: snapshot.data!.deleteDownloadedPlayedEpisodes,
+                    onChanged: (value) => setState(() => settingsBloc.deleteDownloadedPlayedEpisodes(value)),
+                  ),
+                ),
+              ),
+              MergeSemantics(
+                child: ListTile(
+                  leading: const Icon(PhosphorIconsRegular.clockCountdown),
+                  title: Text(L.of(context)!.delete_downloads_after),
+                  subtitle: Text(L.of(context)!.delete_downloads_after_description),
+                  trailing: DropdownButton<int>(
+                    value: snapshot.data!.deleteDownloadsAfterDays,
+                    underline: Container(),
+                    items: [
+                      for (final d in {...deleteAfterDayChoices, snapshot.data!.deleteDownloadsAfterDays})
+                        DropdownMenuItem(value: d, child: Text(deleteAfterDaysLabel(context, d))),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setState(() => settingsBloc.setDeleteDownloadsAfterDays(value));
+                    },
+                  ),
+                ),
+              ),
+              SettingsDividerLabel(label: L.of(context)!.server_downloads_title),
+              const Divider(),
+              const ServerDownloadDefaults(),
+              SettingsDividerLabel(label: L.of(context)!.settings_debug),
               const Divider(),
               ListTile(
-                title: const Text('App Logs'),
-                subtitle: const Text('View debug logs and device information'),
-                leading: const Icon(Icons.bug_report),
+                title: Text(L.of(context)!.app_logs),
+                subtitle: Text(L.of(context)!.app_logs_description),
+                leading: const Icon(PhosphorIconsRegular.bug),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -267,7 +410,7 @@ class _SettingsState extends State<Settings> {
                   );
                 },
               ),
-              SettingsDividerLabel(label: 'Certificates'),
+              SettingsDividerLabel(label: L.of(context)!.certificates),
               const Divider(),
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 16.0),
@@ -283,6 +426,34 @@ class _SettingsState extends State<Settings> {
   /// Dropdown for selecting a skip interval (in seconds). Ensures the
   /// currently-stored value is always selectable even if it isn't one of the
   /// preset options.
+  /// Applies [code] here and saves it to the account, like the web app's
+  /// language setting. Empty means follow the device language.
+  Future<void> _setLanguage(SettingsBloc settingsBloc, AppSettings settings, String code) async {
+    settingsBloc.setLanguage(code);
+    final server = settings.pinepodsServer;
+    final apiKey = settings.pinepodsApiKey;
+    final userId = settings.pinepodsUserId;
+    if (server == null || apiKey == null || userId == null) return;
+    await AccountLanguage.save(
+      server: server,
+      apiKey: apiKey,
+      userId: userId,
+      language: code.isEmpty ? null : code,
+    );
+  }
+
+  Future<void> _setUseGravatar(SettingsBloc settingsBloc, AppSettings settings, bool value) async {
+    final previous = settings.pinepodsUseGravatar;
+    settingsBloc.setPinepodsUseGravatar(value);
+    final service = PinepodsService()..setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
+    if (!await service.setUseGravatar(settings.pinepodsUserId!, value)) {
+      settingsBloc.setPinepodsUseGravatar(previous);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(L.of(context)!.could_not_update_gravatar)));
+      }
+    }
+  }
+
   Widget _buildIntervalDropdown({
     required BuildContext context,
     required int value,
@@ -353,7 +524,7 @@ class _SettingsState extends State<Settings> {
       navigationBar: CupertinoNavigationBar(
         padding: const EdgeInsetsDirectional.all(0.0),
         leading: CupertinoButton(
-            child: const Icon(Icons.arrow_back_ios),
+            child: const Icon(PhosphorIconsRegular.caretLeft),
             onPressed: () {
               Navigator.pop(context);
             }),
@@ -443,13 +614,13 @@ class _WebAppInfoWidget extends StatelessWidget {
                   Row(
                     children: [
                       Icon(
-                        Icons.web,
+                        PhosphorIconsRegular.globe,
                         color: Theme.of(context).primaryColor,
                         size: 20,
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        'Web App Settings',
+                        L.of(context)!.web_app_settings,
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           color: Theme.of(context).primaryColor,
@@ -459,7 +630,7 @@ class _WebAppInfoWidget extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Many more server side and user settings available from the PinePods web app. Please head to $serverUrl to adjust much more',
+                    L.of(context)!.web_app_settings_description(serverUrl),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],

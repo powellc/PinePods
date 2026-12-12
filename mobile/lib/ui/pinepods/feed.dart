@@ -15,11 +15,16 @@ import 'package:pinepods_mobile/ui/pinepods/podcast_nav.dart';
 import 'package:pinepods_mobile/ui/widgets/pinepods_episode_card.dart';
 import 'package:pinepods_mobile/ui/pinepods/episode_details.dart';
 import 'package:pinepods_mobile/ui/utils/player_utils.dart';
+import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:pinepods_mobile/ui/utils/position_utils.dart';
 import 'package:pinepods_mobile/ui/widgets/server_error_page.dart';
 import 'package:pinepods_mobile/services/error_handling_service.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
 import 'package:provider/provider.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/ui/widgets/soft_ui.dart';
+import 'package:sliver_tools/sliver_tools.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class PinepodsFeed extends StatefulWidget {
   // Constructor with optional key parameter
@@ -74,7 +79,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final service = GlobalServices.pinepodsAudioService;
     if (service == null) {
       final logger = AppLogger();
-      logger.error('Feed', 'Global audio service is null - this should not happen');
+      logger.error(L.of(context)!.feed, 'Global audio service is null - this should not happen');
     }
     return service;
   }
@@ -96,7 +101,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           settings.pinepodsApiKey == null ||
           settings.pinepodsUserId == null) {
         setState(() {
-          _errorMessage = 'Not connected to PinePods server. Please login first.';
+          _errorMessage = L.of(context)!.not_connected_please_login;
           _isLoading = false;
         });
         return;
@@ -131,7 +136,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
       await _loadFavoritePodcastIds(userId);
     } catch (e) {
       setState(() {
-        _errorMessage = 'Failed to load recent episodes: ${e.toString()}';
+        _errorMessage = L.of(context)!.failed_to_load_recent_episodes_error(e.toString());
         _isLoading = false;
       });
     }
@@ -208,37 +213,24 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
   // Proactively load local download status for all episodes
   Future<void> _loadLocalDownloadStatuses() async {
     final logger = AppLogger();
-    logger.debug('Feed', 'Loading local download statuses for ${_episodes.length} episodes');
+    logger.debug(L.of(context)!.feed, 'Loading local download statuses for ${_episodes.length} episodes');
     
     try {
       final podcastBloc = Provider.of<PodcastBloc>(context, listen: false);
       
-      // Get all downloaded episodes from repository
-      final allEpisodes = await podcastBloc.podcastService.repository.findAllEpisodes();
-      logger.debug('Feed', 'Found ${allEpisodes.length} total episodes in repository');
-      
-      // Filter to PinePods episodes only and log them
-      final pinepodsEpisodes = allEpisodes.where((ep) => ep.guid.startsWith('pinepods_')).toList();
-      logger.debug('Feed', 'Found ${pinepodsEpisodes.length} PinePods episodes in repository');
-      
-      // Found pinepods episodes in repository
-      
-      // Now check each feed episode against the repository
+      final localById = await LocalDownloadUtils.localEpisodesById(
+        podcastBloc.podcastService.repository,
+      );
+
       for (final episode in _episodes) {
         final guid = _generateEpisodeGuid(episode);
-        
-        // Look for episodes with either new format (pinepods_123) or old format (pinepods_123_timestamp)
-        final matchingEpisodes = allEpisodes.where((ep) => 
-          ep.guid == guid || ep.guid.startsWith('${guid}_')
-        ).toList();
-        
-        // Checking for matching episodes
-        
+        final matchingEpisodes = localById[episode.episodeId] ?? const <Episode>[];
+
         // Consider downloaded if ANY matching episode is downloaded
-        final isDownloaded = matchingEpisodes.any((ep) => 
+        final isDownloaded = matchingEpisodes.any((ep) =>
           ep.downloaded || ep.downloadState == DownloadState.downloaded
         );
-        
+
         _localDownloadStatus[guid] = isDownloaded;
         // Episode status checked
       }
@@ -246,7 +238,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
       // Download statuses cached
       
     } catch (e) {
-      logger.error('Feed', 'Error loading local download statuses', e.toString());
+      logger.error(L.current.feed, 'Error loading local download statuses', e.toString());
     }
   }
 
@@ -258,13 +250,13 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
 
   Future<void> _playEpisode(PinepodsEpisode episode) async {
     final logger = AppLogger();
-    logger.info('Feed', 'Attempting to play episode: ${episode.episodeTitle}');
+    logger.info(L.of(context)!.feed, 'Attempting to play episode: ${episode.episodeTitle}');
     
     if (_audioService == null) {
-      logger.error('Feed', 'Audio service not available for episode: ${episode.episodeTitle}');
+      logger.error(L.of(context)!.feed, 'Audio service not available for episode: ${episode.episodeTitle}');
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Audio service not available'),
+        SnackBar(
+          content: Text(L.of(context)!.audio_service_not_available),
           backgroundColor: Colors.red,
         ),
       );
@@ -280,14 +272,14 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         resume: episode.isStarted, // Resume if episode was previously started
       );
 
-      logger.info('Feed', 'Successfully started playing episode: ${episode.episodeTitle}');
+      logger.info(L.current.feed, 'Successfully started playing episode: ${episode.episodeTitle}');
     } catch (e) {
-      logger.error('Feed', 'Failed to play episode: ${episode.episodeTitle}', e.toString());
+      logger.error(L.current.feed, 'Failed to play episode: ${episode.episodeTitle}', e.toString());
       
       // Show error message
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to play episode: ${e.toString()}'),
+          content: Text(L.current.failed_to_play_episode(e.toString())),
           backgroundColor: Colors.red,
           duration: const Duration(seconds: 3),
         ),
@@ -337,6 +329,10 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           Navigator.of(context).pop();
           _toggleQueueEpisode(episodeIndex);
         },
+        onQueueAt: (position) {
+          Navigator.of(context).pop();
+          _toggleQueueEpisode(episodeIndex, position: position);
+        },
         onMarkComplete: () {
           Navigator.of(context).pop();
           _toggleMarkComplete(episodeIndex);
@@ -370,7 +366,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -404,12 +400,12 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
             isYoutube: episode.isYoutube,
           );
         });
-        _showSnackBar('Episode saved!', Colors.green);
+        _showSnackBar(L.current.episode_saved, Colors.green);
       } else {
-        _showSnackBar('Failed to save episode', Colors.red);
+        _showSnackBar(L.current.failed_to_save_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error saving episode: $e', Colors.red);
+      _showSnackBar(L.current.error_saving_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -422,7 +418,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -456,12 +452,12 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
             isYoutube: episode.isYoutube,
           );
         });
-        _showSnackBar('Removed from saved episodes', Colors.orange);
+        _showSnackBar(L.current.removed_from_saved_episodes, Colors.orange);
       } else {
-        _showSnackBar('Failed to remove saved episode', Colors.red);
+        _showSnackBar(L.current.failed_to_remove_saved_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error removing saved episode: $e', Colors.red);
+      _showSnackBar(L.current.error_removing_saved_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -474,7 +470,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -491,12 +487,12 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(episode, downloaded: true);
         });
-        _showSnackBar('Episode download queued!', Colors.green);
+        _showSnackBar(L.current.episode_download_queued, Colors.green);
       } else {
-        _showSnackBar('Failed to queue download', Colors.red);
+        _showSnackBar(L.current.failed_to_queue_download, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error downloading episode: $e', Colors.red);
+      _showSnackBar(L.current.error_downloading_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -509,7 +505,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -526,25 +522,25 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         setState(() {
           _episodes[episodeIndex] = _updateEpisodeProperty(episode, downloaded: false);
         });
-        _showSnackBar('Episode deleted from server', Colors.orange);
+        _showSnackBar(L.current.episode_deleted_from_server, Colors.orange);
       } else {
-        _showSnackBar('Failed to delete episode', Colors.red);
+        _showSnackBar(L.current.failed_to_delete_episode, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error deleting episode: $e', Colors.red);
+      _showSnackBar(L.current.error_deleting_episode(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
   }
 
-  Future<void> _toggleQueueEpisode(int episodeIndex) async {
+  Future<void> _toggleQueueEpisode(int episodeIndex, {String? position}) async {
     final episode = _episodes[episodeIndex];
     final settingsBloc = Provider.of<SettingsBloc>(context, listen: false);
     final settings = settingsBloc.currentSettings;
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -562,27 +558,28 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: false);
           });
-          _showSnackBar('Removed from queue', Colors.orange);
+          _showSnackBar(L.current.removed_from_queue, Colors.orange);
         }
       } else {
         success = await _pinepodsService.queueEpisode(
           episode.episodeId,
           userId,
           episode.isYoutube,
+          position: position,
         );
         if (success) {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: true);
           });
-          _showSnackBar('Added to queue!', Colors.green);
+          _showSnackBar(L.current.added_to_queue_excl, Colors.green);
         }
       }
 
       if (!success) {
-        _showSnackBar('Failed to update queue', Colors.red);
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating queue: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_queue(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -595,7 +592,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     final userId = settings.pinepodsUserId;
 
     if (userId == null) {
-      _showSnackBar('Not logged in', Colors.red);
+      _showSnackBar(L.of(context)!.not_logged_in, Colors.red);
       return;
     }
 
@@ -613,7 +610,7 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, completed: false);
           });
-          _showSnackBar('Marked as incomplete', Colors.orange);
+          _showSnackBar(L.current.marked_as_incomplete, Colors.orange);
         }
       } else {
         success = await _pinepodsService.markEpisodeCompleted(
@@ -625,15 +622,15 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           setState(() {
             _episodes[episodeIndex] = _updateEpisodeProperty(episode, completed: true);
           });
-          _showSnackBar('Marked as complete!', Colors.green);
+          _showSnackBar(L.current.marked_as_complete, Colors.green);
         }
       }
 
       if (!success) {
-        _showSnackBar('Failed to update completion status', Colors.red);
+        _showSnackBar(L.current.failed_to_update_completion, Colors.red);
       }
     } catch (e) {
-      _showSnackBar('Error updating completion: $e', Colors.red);
+      _showSnackBar(L.current.error_updating_completion(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -663,30 +660,30 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         transcriptUrls: [],
       );
       final logger = AppLogger();
-      logger.debug('Feed', 'Created local episode with GUID: ${localEpisode.guid}');
-      logger.debug('Feed', 'Episode title: ${localEpisode.title}');
-      logger.debug('Feed', 'Episode URL: ${localEpisode.contentUrl}');
+      logger.debug(L.of(context)!.feed, 'Created local episode with GUID: ${localEpisode.guid}');
+      logger.debug(L.of(context)!.feed, 'Episode title: ${localEpisode.title}');
+      logger.debug(L.of(context)!.feed, 'Episode URL: ${localEpisode.contentUrl}');
       
       final podcastBloc = Provider.of<PodcastBloc>(context, listen: false);
       
       // First save the episode to the repository so it can be tracked
       await podcastBloc.podcastService.saveEpisode(localEpisode);
-      logger.debug('Feed', 'Episode saved to repository');
+      logger.debug(L.current.feed, 'Episode saved to repository');
       
       // Use the download service from podcast bloc
       final success = await podcastBloc.downloadService.downloadEpisode(localEpisode);
-      logger.debug('Feed', 'Download service result: $success');
+      logger.debug(L.current.feed, 'Download service result: $success');
       
       if (success) {
         _updateLocalDownloadStatus(episode, true);
-        _showSnackBar('Episode download started', Colors.green);
+        _showSnackBar(L.current.episode_download_started, Colors.green);
       } else {
-        _showSnackBar('Failed to start download', Colors.red);
+        _showSnackBar(L.current.failed_to_start_download, Colors.red);
       }
     } catch (e) {
       final logger = AppLogger();
-      logger.error('Feed', 'Error in local download for episode: ${episode.episodeTitle}', e.toString());
-      _showSnackBar('Error starting local download: $e', Colors.red);
+      logger.error(L.current.feed, 'Error in local download for episode: ${episode.episodeTitle}', e.toString());
+      _showSnackBar(L.current.error_starting_local_download(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -701,17 +698,14 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
       final guid = _generateEpisodeGuid(episode);
       
       // Get all episodes and find matches with both new and old GUID formats
-      final allEpisodes = await podcastBloc.podcastService.repository.findAllEpisodes();
-      final matchingEpisodes = allEpisodes.where((ep) => 
-        ep.guid == guid || ep.guid.startsWith('${guid}_')
-      ).toList();
+      final matchingEpisodes = await podcastBloc.podcastService.repository.findEpisodesByGuidOrLegacy(guid);
       
-      logger.debug('Feed', 'Found ${matchingEpisodes.length} episodes to delete for $guid');
+      logger.debug(L.current.feed, 'Found ${matchingEpisodes.length} episodes to delete for $guid');
       
       if (matchingEpisodes.isNotEmpty) {
         // Delete ALL matching episodes (handles duplicates from old timestamp GUIDs)
         for (final localEpisode in matchingEpisodes) {
-          logger.debug('Feed', 'Deleting episode: ${localEpisode.guid}');
+          logger.debug(L.current.feed, 'Deleting episode: ${localEpisode.guid}');
           await podcastBloc.podcastService.repository.deleteEpisode(localEpisode);
         }
         
@@ -719,13 +713,13 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         _updateLocalDownloadStatus(episode, false);
         
         final deletedCount = matchingEpisodes.length;
-        _showSnackBar('Deleted $deletedCount local download${deletedCount > 1 ? 's' : ''}', Colors.orange);
+        _showSnackBar(L.current.deleted_local_downloads(deletedCount), Colors.orange);
       } else {
-        _showSnackBar('Local download not found', Colors.red);
+        _showSnackBar(L.current.local_download_not_found, Colors.red);
       }
     } catch (e) {
-      logger.error('Feed', 'Error deleting local download for episode: ${episode.episodeTitle}', e.toString());
-      _showSnackBar('Error deleting local download: $e', Colors.red);
+      logger.error(L.current.feed, 'Error deleting local download for episode: ${episode.episodeTitle}', e.toString());
+      _showSnackBar(L.current.error_deleting_local_download(e.toString()), Colors.red);
     }
 
     _hideContextMenu();
@@ -740,11 +734,11 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
   Future<bool> _isEpisodeDownloadedLocally(PinepodsEpisode episode) async {
     final guid = _generateEpisodeGuid(episode);
     final logger = AppLogger();
-    logger.debug('Feed', 'Checking download status for episode: ${episode.episodeTitle}, GUID: $guid');
+    logger.debug(L.of(context)!.feed, 'Checking download status for episode: ${episode.episodeTitle}, GUID: $guid');
     
     // Check cache first
     if (_localDownloadStatus.containsKey(guid)) {
-      logger.debug('Feed', 'Found cached status for $guid: ${_localDownloadStatus[guid]}');
+      logger.debug(L.of(context)!.feed, 'Found cached status for $guid: ${_localDownloadStatus[guid]}');
       return _localDownloadStatus[guid]!;
     }
     
@@ -752,12 +746,9 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
       final podcastBloc = Provider.of<PodcastBloc>(context, listen: false);
       
       // Get all episodes and find matches with both new and old GUID formats
-      final allEpisodes = await podcastBloc.podcastService.repository.findAllEpisodes();
-      final matchingEpisodes = allEpisodes.where((ep) => 
-        ep.guid == guid || ep.guid.startsWith('${guid}_')
-      ).toList();
+      final matchingEpisodes = await podcastBloc.podcastService.repository.findEpisodesByGuidOrLegacy(guid);
       
-      logger.debug('Feed', 'Repository lookup for $guid: found ${matchingEpisodes.length} matching episodes');
+      logger.debug(L.current.feed, 'Repository lookup for $guid: found ${matchingEpisodes.length} matching episodes');
       
       // Found matching episodes
       
@@ -766,14 +757,14 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
         ep.downloaded || ep.downloadState == DownloadState.downloaded
       );
       
-      logger.debug('Feed', 'Final download status for $guid: $isDownloaded');
+      logger.debug(L.current.feed, 'Final download status for $guid: $isDownloaded');
       
       // Cache the result
       _localDownloadStatus[guid] = isDownloaded;
       return isDownloaded;
     } catch (e) {
       final logger = AppLogger();
-      logger.error('Feed', 'Error checking local download status for episode: ${episode.episodeTitle}', e.toString());
+      logger.error(L.current.feed, 'Error checking local download status for episode: ${episode.episodeTitle}', e.toString());
       return false;
     }
   }
@@ -831,16 +822,8 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
   Widget build(BuildContext context) {
     if (_isLoading) {
       return const SliverFillRemaining(
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 16),
-              Text('Loading recent episodes...'),
-            ],
-          ),
-        ),
+        hasScrollBody: false,
+        child: Center(child: CircularProgressIndicator()),
       );
     }
 
@@ -850,47 +833,63 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
           ? null 
           : _errorMessage,
         onRetry: _refresh,
-        title: 'Feed Unavailable',
+        title: L.of(context)!.feed_unavailable,
         subtitle: _errorMessage.isServerConnectionError
-          ? 'Unable to connect to the PinePods server'
-          : 'Failed to load recent episodes',
+          ? L.of(context)!.unable_to_connect_server
+          : L.of(context)!.failed_to_load_recent_episodes,
       );
     }
 
     if (_episodes.isEmpty) {
-      return const SliverFillRemaining(
+      return SliverFillRemaining(
+        hasScrollBody: false,
         child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.inbox_outlined,
-                size: 64,
-                color: Colors.grey,
-              ),
-              SizedBox(height: 16),
-              Text(
-                'No recent episodes found',
-                style: TextStyle(
-                  fontSize: 18,
-                  color: Colors.grey,
-                ),
-              ),
-              SizedBox(height: 8),
-              Text(
-                'Episodes from the last 30 days will appear here',
-                style: TextStyle(
-                  color: Colors.grey,
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ],
+          child: SoftEmptyState(
+            icon: PhosphorIconsRegular.tray,
+            title: L.of(context)!.no_recent_episodes,
+            body: L.of(context)!.feed_empty_body,
           ),
         ),
       );
     }
 
-    return _buildEpisodesList();
+    return MultiSliver(
+      children: [
+        SliverToBoxAdapter(
+          child: SoftSectionHeader(
+            title: L.of(context)!.feed,
+            trailing: [
+              IconButton(
+                tooltip: L.of(context)!.refresh,
+                icon: const Icon(PhosphorIconsRegular.arrowClockwise),
+                onPressed: _refresh,
+              ),
+            ],
+          ),
+        ),
+        ListToolbar.sliver(
+          context,
+          ListToolbar<void>(
+            filters: [
+              ToolbarFilter(
+                label: L.of(context)!.filter_all,
+                selected: !_favoritesOnly,
+                onTap: () {
+                  if (_favoritesOnly) _toggleFavoritesFilter();
+                },
+              ),
+              ToolbarFilter(
+                label: L.of(context)!.favorites,
+                icon: _favoritesOnly ? PhosphorIconsFill.star : PhosphorIconsRegular.star,
+                selected: _favoritesOnly,
+                onTap: _toggleFavoritesFilter,
+              ),
+            ],
+          ),
+        ),
+        _buildEpisodesList(),
+      ],
+    );
   }
 
   Widget _buildEpisodesList() {
@@ -901,56 +900,15 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
     return SliverList(
       delegate: SliverChildBuilderDelegate(
         (context, index) {
-          if (index == 0) {
-            // Header
-            return Padding(
-              padding: const EdgeInsets.all(16.0),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Recent Episodes',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        icon: Icon(
-                          _favoritesOnly ? Icons.star : Icons.star_border,
-                          color: _favoritesOnly
-                              ? Colors.amber
-                              : Theme.of(context).iconTheme.color,
-                        ),
-                        tooltip: _favoritesOnly
-                            ? 'Show all podcasts'
-                            : 'Show favorites only',
-                        onPressed: _toggleFavoritesFilter,
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.refresh),
-                        onPressed: _refresh,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+          if (showEmptyFavorites && index == 0) {
+            return SoftEmptyState(
+              icon: PhosphorIconsRegular.star,
+              title: L.of(context)!.no_favorite_episodes,
+              body: L.of(context)!.favorites_empty_body,
             );
           }
 
-          if (showEmptyFavorites && index == 1) {
-            return const Padding(
-              padding: EdgeInsets.symmetric(vertical: 32.0, horizontal: 16.0),
-              child: Center(
-                child: Text('No episodes from favorite podcasts.'),
-              ),
-            );
-          }
-
-          final position = index - 1;
+          final position = index;
 
           // Footer: loading spinner that triggers the next page when rendered
           if (showFooter && position == visibleIndices.length) {
@@ -981,200 +939,10 @@ class _PinepodsFeedState extends State<PinepodsFeed> {
             onPlayPressed: () => _playEpisode(_episodes[episodeIndex]),
           );
         },
-        // +1 header, + visible episodes, + optional footer or empty message
-        childCount: 1 +
-            (showEmptyFavorites ? 1 : visibleIndices.length) +
+        // Visible episodes, + optional footer or empty message
+        childCount: (showEmptyFavorites ? 1 : visibleIndices.length) +
             (showFooter ? 1 : 0),
       ),
     );
   }
-
-  Widget _buildEpisodeCard(PinepodsEpisode episode, int episodeIndex) {
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 4.0),
-      elevation: 1,
-      child: InkWell(
-        onTap: () {
-          // TODO: Navigate to episode details or start playing
-        },
-        onLongPress: () => _showContextMenu(episodeIndex),
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.all(12.0),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Episode artwork (smaller)
-              ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: episode.episodeArtwork.isNotEmpty
-                    ? Image.network(
-                        episode.episodeArtwork,
-                        width: 50,
-                        height: 50,
-                        fit: BoxFit.cover,
-                        cacheWidth: 100, // Optimize memory usage
-                        cacheHeight: 100,
-                        errorBuilder: (context, error, stackTrace) {
-                          return Container(
-                            width: 50,
-                            height: 50,
-                            decoration: BoxDecoration(
-                              color: Colors.grey[300],
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: const Icon(
-                              Icons.music_note,
-                              color: Colors.grey,
-                              size: 24,
-                            ),
-                          );
-                        },
-                        loadingBuilder: (context, child, loadingProgress) {
-                          if (loadingProgress == null) return child;
-                          return Container(
-                            width: 50,
-                            height: 50,
-                            decoration: BoxDecoration(
-                              color: Colors.grey[200],
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: const Center(
-                              child: SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              ),
-                            ),
-                          );
-                        },
-                      )
-                    : Container(
-                        width: 50,
-                        height: 50,
-                        decoration: BoxDecoration(
-                          color: Colors.grey[300],
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: const Icon(
-                          Icons.music_note,
-                          color: Colors.grey,
-                          size: 24,
-                        ),
-                      ),
-              ),
-              const SizedBox(width: 12),
-              
-              // Episode info
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      episode.episodeTitle,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      episode.podcastName,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).primaryColor,
-                        fontWeight: FontWeight.w500,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Text(
-                          episode.formattedPubDate,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: Colors.grey[600],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          episode.formattedDuration,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: Colors.grey[600],
-                          ),
-                        ),
-                      ],
-                    ),
-                    
-                    // Progress bar if episode has been started
-                    if (episode.isStarted) ...[
-                      const SizedBox(height: 6),
-                      LinearProgressIndicator(
-                        value: episode.progressPercentage / 100,
-                        backgroundColor: Colors.grey[300],
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          Theme.of(context).primaryColor,
-                        ),
-                        minHeight: 2,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              
-              // Action button (just play)
-              IconButton(
-                icon: Icon(
-                  episode.completed ? Icons.replay : Icons.play_arrow,
-                  color: Theme.of(context).primaryColor,
-                ),
-                onPressed: () => _playEpisode(episode),
-                iconSize: 24,
-                padding: const EdgeInsets.all(8),
-                constraints: const BoxConstraints(
-                  minWidth: 40,
-                  minHeight: 40,
-                ),
-              ),
-              
-              // Status indicators (compact)
-              if (episode.saved || episode.downloaded || episode.queued)
-                SizedBox(
-                  width: 20,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (episode.saved)
-                        Icon(
-                          Icons.bookmark,
-                          color: Colors.orange[600],
-                          size: 14,
-                        ),
-                      if (episode.downloaded)
-                        Icon(
-                          Icons.download_done,
-                          color: Colors.blue[600],
-                          size: 14,
-                        ),
-                      if (episode.queued)
-                        Icon(
-                          Icons.queue_music,
-                          color: Colors.purple[600],
-                          size: 14,
-                        ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
 }

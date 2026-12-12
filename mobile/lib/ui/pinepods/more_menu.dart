@@ -4,6 +4,8 @@ import 'package:pinepods_mobile/ui/library/downloads.dart';
 import 'package:pinepods_mobile/ui/settings/settings.dart';
 import 'package:pinepods_mobile/ui/pinepods/saved.dart';
 import 'package:pinepods_mobile/ui/pinepods/history.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class PinepodsMoreMenu extends StatelessWidget {
   // Constructor with optional key parameter
@@ -18,9 +20,9 @@ class PinepodsMoreMenu extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'More Options',
-                style: TextStyle(
+              Text(
+                L.of(context)!.more_options,
+                style: const TextStyle(
                   fontSize: 24,
                   fontWeight: FontWeight.bold,
                 ),
@@ -28,14 +30,14 @@ class PinepodsMoreMenu extends StatelessWidget {
               const SizedBox(height: 16),
               _buildMenuItem(
                 context,
-                'Downloads',
-                Icons.download_outlined,
+                L.of(context)!.downloads,
+                PhosphorIconsRegular.downloadSimple,
                     () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
                     fullscreenDialog: false,
                     builder: (context) => Scaffold(
-                      appBar: AppBar(title: const Text('Downloads')),
+                      appBar: AppBar(title: Text(L.of(context)!.downloads)),
                       body: const CustomScrollView(
                         slivers: [Downloads()],
                       ),
@@ -45,14 +47,14 @@ class PinepodsMoreMenu extends StatelessWidget {
               ),
               _buildMenuItem(
                 context,
-                'Saved Episodes',
-                Icons.bookmark_outline,
+                L.of(context)!.saved_and_collections,
+                PhosphorIconsRegular.bookmarkSimple,
                     () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
                     fullscreenDialog: false,
                     builder: (context) => Scaffold(
-                      appBar: AppBar(title: const Text('Saved Episodes')),
+                      appBar: AppBar(title: Text(L.of(context)!.saved_and_collections)),
                       body: const CustomScrollView(
                         slivers: [PinepodsSaved()],
                       ),
@@ -62,14 +64,14 @@ class PinepodsMoreMenu extends StatelessWidget {
               ),
               _buildMenuItem(
                 context,
-                'History',
-                Icons.history,
+                L.of(context)!.history,
+                PhosphorIconsRegular.clockCounterClockwise,
                     () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
                     fullscreenDialog: false,
                     builder: (context) => Scaffold(
-                      appBar: AppBar(title: const Text('History')),
+                      appBar: AppBar(title: Text(L.of(context)!.history)),
                       body: const CustomScrollView(
                         slivers: [PinepodsHistory()],
                       ),
@@ -79,8 +81,8 @@ class PinepodsMoreMenu extends StatelessWidget {
               ),
               _buildMenuItem(
                 context,
-                'Settings',
-                Icons.settings_outlined,
+                L.of(context)!.settings_label,
+                PhosphorIconsRegular.gear,
                     () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
@@ -108,7 +110,7 @@ class PinepodsMoreMenu extends StatelessWidget {
       child: ListTile(
         leading: Icon(icon),
         title: Text(title),
-        trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+        trailing: const Icon(PhosphorIconsRegular.caretRight, size: 16),
         onTap: onTap,
       ),
     );

@@ -7,6 +7,8 @@ import 'package:pinepods_mobile/entities/episode.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:provider/provider.dart';
+import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
+import 'package:pinepods_mobile/l10n/L.dart';
 
 class DownloadActivity extends StatefulWidget {
   const DownloadActivity({super.key});
@@ -57,7 +59,7 @@ class _DownloadActivityState extends State<DownloadActivity> {
         _pinepodsService.setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
         serverTasks = await _pinepodsService.getDownloadActivity(settings.pinepodsUserId!);
       } catch (e) {
-        serverError = 'Failed to load server download activity.';
+        serverError = L.current.failed_to_load_server_download_activity;
       }
     }
 
@@ -96,9 +98,9 @@ class _DownloadActivityState extends State<DownloadActivity> {
         status: _statusForState(e.downloadState),
         progress: (e.downloadPercentage ?? 0).toDouble(),
         message: e.downloadState == DownloadState.failed
-            ? 'Local download failed'
+            ? L.of(context)!.local_download_failed
             : e.downloadState == DownloadState.cancelled
-                ? 'Download cancelled'
+                ? L.of(context)!.download_cancelled
                 : null,
         createdAt: updated,
         updatedAt: updated,
@@ -136,7 +138,7 @@ class _DownloadActivityState extends State<DownloadActivity> {
       if (episode == null) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Episode no longer available'), duration: Duration(seconds: 2)),
+          SnackBar(content: Text(L.of(context)!.episode_no_longer_available), duration: const Duration(seconds: 2)),
         );
         return;
       }
@@ -144,7 +146,7 @@ class _DownloadActivityState extends State<DownloadActivity> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(success ? 'Local download restarted' : 'Failed to restart download'),
+          content: Text(success ? L.of(context)!.local_download_restarted : L.of(context)!.failed_to_restart_download),
           backgroundColor: success ? Colors.green : Colors.red,
           duration: const Duration(seconds: 2),
         ),
@@ -170,7 +172,7 @@ class _DownloadActivityState extends State<DownloadActivity> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(success ? 'Download queued' : 'Failed to queue download'),
+        content: Text(success ? 'Download queued' : L.of(context)!.failed_to_queue_download),
         backgroundColor: success ? Colors.green : Colors.red,
         duration: const Duration(seconds: 2),
       ),
@@ -179,12 +181,42 @@ class _DownloadActivityState extends State<DownloadActivity> {
     if (success) _loadActivity();
   }
 
+  /// A finished task the server keeps in the activity list (local entries come from the
+  /// episode records and go when the download does).
+  bool _isServerFinished(DownloadTask t) => t.taskType != 'local' && (t.isCompleted || t.isFailed);
+
+  Future<void> _clearFinished() async {
+    final ok = await _pinepodsService.clearFinishedTasks();
+    if (!mounted) return;
+    if (ok) {
+      setState(() => _tasks = _tasks.where((t) => !_isServerFinished(t)).toList());
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(L.of(context)!.failed_to_load_server_download_activity)),
+      );
+    }
+  }
+
+  Future<void> _dismiss(DownloadTask task) async {
+    setState(() => _tasks = _tasks.where((t) => t.id != task.id).toList());
+    await _pinepodsService.dismissTask(task.id);
+  }
+
+  Future<void> _cancel(DownloadTask task) async {
+    final ok = await _pinepodsService.cancelTask(task.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(ok ? L.of(context)!.transcription_cancelled : L.of(context)!.could_not_cancel_task)),
+    );
+    _loadActivity();
+  }
+
   String _relativeTime(DateTime dt) {
     final diff = DateTime.now().difference(dt);
     if (diff.inMinutes < 1) return 'just now';
-    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
-    if (diff.inHours < 24) return '${diff.inHours}h ago';
-    return '${diff.inDays}d ago';
+    if (diff.inMinutes < 60) return L.of(context)!.minutes_ago_short(diff.inMinutes);
+    if (diff.inHours < 24) return L.of(context)!.hours_ago_short(diff.inHours);
+    return L.of(context)!.days_ago_short(diff.inDays);
   }
 
   @override
@@ -193,12 +225,18 @@ class _DownloadActivityState extends State<DownloadActivity> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Download Activity'),
+        title: Text(L.of(context)!.download_activity_title),
         actions: [
+          if (_tasks.any(_isServerFinished))
+            IconButton(
+              icon: const Icon(PhosphorIconsRegular.broom),
+              onPressed: _clearFinished,
+              tooltip: L.of(context)!.clear_finished_tasks,
+            ),
           IconButton(
-            icon: const Icon(Icons.refresh),
+            icon: const Icon(PhosphorIconsRegular.arrowClockwise),
             onPressed: _loadActivity,
-            tooltip: 'Refresh',
+            tooltip: L.of(context)!.refresh,
           ),
         ],
       ),
@@ -216,11 +254,11 @@ class _DownloadActivityState extends State<DownloadActivity> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.error_outline, size: 64, color: Colors.red[300]),
+            Icon(PhosphorIconsRegular.warningCircle, size: 64, color: Colors.red[300]),
             const SizedBox(height: 16),
             Text(_errorMessage!, textAlign: TextAlign.center),
             const SizedBox(height: 16),
-            ElevatedButton(onPressed: _loadActivity, child: const Text('Retry')),
+            ElevatedButton(onPressed: _loadActivity, child: Text(L.of(context)!.retry)),
           ],
         ),
       );
@@ -231,12 +269,12 @@ class _DownloadActivityState extends State<DownloadActivity> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.download_outlined, size: 64, color: Colors.grey[400]),
+            Icon(PhosphorIconsRegular.downloadSimple, size: 64, color: Colors.grey[400]),
             const SizedBox(height: 16),
-            Text('No recent download activity', style: theme.textTheme.titleMedium),
+            Text(L.of(context)!.no_recent_download_activity, style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
             Text(
-              'Downloads triggered in the last 7 days will appear here.',
+              L.of(context)!.download_activity_empty_body,
               style: theme.textTheme.bodyMedium?.copyWith(color: theme.hintColor),
               textAlign: TextAlign.center,
             ),
@@ -251,7 +289,23 @@ class _DownloadActivityState extends State<DownloadActivity> {
         padding: const EdgeInsets.symmetric(vertical: 8),
         itemCount: _tasks.length,
         separatorBuilder: (_, __) => const Divider(height: 1),
-        itemBuilder: (context, index) => _buildTaskTile(_tasks[index], theme),
+        itemBuilder: (context, index) {
+          final task = _tasks[index];
+          final tile = _buildTaskTile(task, theme);
+          if (!_isServerFinished(task)) return tile;
+          return Dismissible(
+            key: ValueKey('task-${task.id}'),
+            direction: DismissDirection.endToStart,
+            background: Container(
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 20),
+              color: theme.colorScheme.error.withValues(alpha: 0.15),
+              child: Icon(PhosphorIconsRegular.x, color: theme.colorScheme.error),
+            ),
+            onDismissed: (_) => _dismiss(task),
+            child: tile,
+          );
+        },
       ),
     );
   }
@@ -262,9 +316,9 @@ class _DownloadActivityState extends State<DownloadActivity> {
     final isActive = task.isActive;
 
     final statusIcon = isCompleted
-        ? Icon(Icons.check_circle, color: Colors.green[600], size: 22)
+        ? Icon(PhosphorIconsFill.checkCircle, color: Colors.green[600], size: 22)
         : isFailed
-            ? Icon(Icons.cancel, color: Colors.red[600], size: 22)
+            ? Icon(PhosphorIconsFill.xCircle, color: Colors.red[600], size: 22)
             : SizedBox(
                 width: 22,
                 height: 22,
@@ -274,8 +328,12 @@ class _DownloadActivityState extends State<DownloadActivity> {
                 ),
               );
 
-    final title = task.episodeTitle ?? _titleFromMessage(task.message) ?? 'Unknown episode';
-    final subtitle = task.podcastName;
+    final title = task.episodeTitle ??
+        (task.isTranscription ? L.of(context)!.transcript_label : null) ??
+        _titleFromMessage(task.message) ??
+        L.of(context)!.unknown_episode;
+    // Transcriptions often carry no names; their status message says where they are.
+    final subtitle = task.podcastName ?? (task.isTranscription && !isFailed ? task.message : null);
     final timeLabel = _relativeTime(task.updatedAt);
 
     return Padding(
@@ -328,6 +386,18 @@ class _DownloadActivityState extends State<DownloadActivity> {
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ],
+                if (task.isCancellable) ...[
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 30,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _cancel(task),
+                      icon: const Icon(PhosphorIconsRegular.x, size: 14),
+                      label: Text(L.of(context)!.cancel_queued_task, style: const TextStyle(fontSize: 12)),
+                      style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
+                    ),
+                  ),
+                ],
                 if (isFailed && task.message != null) ...[
                   const SizedBox(height: 4),
                   Text(
@@ -340,9 +410,9 @@ class _DownloadActivityState extends State<DownloadActivity> {
                   SizedBox(
                     height: 30,
                     child: OutlinedButton.icon(
-                      onPressed: task.episodeId != null ? () => _retryDownload(task) : null,
-                      icon: const Icon(Icons.replay, size: 14),
-                      label: const Text('Retry', style: TextStyle(fontSize: 12)),
+                      onPressed: task.episodeId != null && !task.isTranscription ? () => _retryDownload(task) : null,
+                      icon: const Icon(PhosphorIconsRegular.arrowCounterClockwise, size: 14),
+                      label: Text(L.of(context)!.retry, style: const TextStyle(fontSize: 12)),
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10),
                         side: BorderSide(color: theme.primaryColor),
@@ -371,10 +441,10 @@ class _DownloadActivityState extends State<DownloadActivity> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(isLocal ? Icons.smartphone : Icons.cloud, size: 11, color: color),
+          Icon(isLocal ? PhosphorIconsRegular.deviceMobile : PhosphorIconsRegular.cloud, size: 11, color: color),
           const SizedBox(width: 3),
           Text(
-            isLocal ? 'Local' : 'Server',
+            isLocal ? 'Local' : L.of(context)!.server,
             style: TextStyle(fontSize: 10, color: color, fontWeight: FontWeight.w600),
           ),
         ],
@@ -385,7 +455,7 @@ class _DownloadActivityState extends State<DownloadActivity> {
   // Extract a title from a status message like "Downloaded Episode Name" or "Preparing Episode Name"
   String? _titleFromMessage(String? message) {
     if (message == null) return null;
-    for (final prefix in ['Downloaded ', 'Downloading ', 'Preparing ', 'Finalizing ', 'Processing ', 'Connecting to ', 'Starting download ']) {
+    for (final prefix in ['Downloaded ', 'Downloading ', 'Preparing ', 'Finalizing ', 'Processing ', 'Connecting to ', 'Starting download ']) { // i18n-ignore
       if (message.startsWith(prefix)) {
         return message.substring(prefix.length);
       }

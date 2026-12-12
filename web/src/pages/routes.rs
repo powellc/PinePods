@@ -8,6 +8,8 @@ pub enum Route {
     Home,
     #[at("/feed")]
     Feed,
+    #[at("/inbox")]
+    Inbox,
     #[not_found]
     #[at("/404")]
     NotFound,
@@ -33,8 +35,8 @@ pub enum Route {
     UserStats,
     #[at("/sign_out")]
     LogOut,
-    #[at("/person/:name")]
-    Person { name: String },
+    #[at("/person/:key")]
+    Person { key: String },
     #[at("/pod_layout")]
     PodLayout,
     #[at("/people_subs")]

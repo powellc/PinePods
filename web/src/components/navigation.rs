@@ -6,7 +6,10 @@ use crate::requests::login_requests::{
     call_get_time_info, call_verify_key, use_check_authentication,
 };
 use crate::requests::setting_reqs::{call_get_theme, call_get_unmatched_podcasts};
-use i18nrs::yew::use_translation;
+use crate::components::context::NotificationMessage;
+
+const UNMATCHED_NOTICE_ID: &str = "local:unmatched-podcasts";
+use crate::components::i18n::use_translation;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::window;
@@ -39,7 +42,14 @@ pub fn navigation_handler(props: &NavigationHandlerProps) -> Html {
 
         use_effect_with((), move |_| {
             if let Some(window) = web_sys::window() {
-                let current_route = window.location().href().unwrap_or_default();
+                // Use the path (and query) only, not the full URL: in the desktop app the URL is
+                // "tauri://localhost" (no trailing "/"), which is not a route.
+                let location = window.location();
+                let current_route = format!(
+                    "{}{}",
+                    location.pathname().unwrap_or_default(),
+                    location.search().unwrap_or_default()
+                );
 
                 // First check local storage for saved state
                 if let Ok(Some(local_storage)) = window.local_storage() {
@@ -110,6 +120,10 @@ pub fn navigation_handler(props: &NavigationHandlerProps) -> Html {
                                                                                 .server_details;
                                                                     },
                                                                 );
+                                                                crate::requests::login_requests::refresh_server_details(
+                                                                    server_name.clone(),
+                                                                    api_key.clone(),
+                                                                );
                                                                 Dispatch::<UserPreferencesState>::global().reduce_mut(move |state| {
                                                                     state.gravatar_url = Some(gravatar_url);
                                                                 });
@@ -156,13 +170,29 @@ pub fn navigation_handler(props: &NavigationHandlerProps) -> Html {
                                                                     }
 
                                                                     if let Ok(unmatched_response) = unmatched_result {
-                                                                        if !unmatched_response.podcasts.is_empty() {
-                                                                            Dispatch::<NotificationState>::global().reduce_mut(|state| {
-                                                                                state.info_message = Some(
-                                                                                    format!("{}", i18n_unmatched_podcasts_notification.replace("{count}", &unmatched_response.podcasts.len().to_string()))
-                                                                                );
+                                                                        // A quiet Activity center notice, not a toast on every load.
+                                                                        let count = unmatched_response.podcasts.len();
+                                                                        Dispatch::<NotificationState>::global().reduce_mut(move |state| {
+                                                                            if count == 0 {
+                                                                                state.local_messages.retain(|m| m.id != UNMATCHED_NOTICE_ID);
+                                                                                return;
+                                                                            }
+                                                                            state.show_local_notice(NotificationMessage {
+                                                                                id: UNMATCHED_NOTICE_ID.to_string(),
+                                                                                user_id,
+                                                                                category: "podcast_index".to_string(),
+                                                                                severity: "info".to_string(),
+                                                                                title: i18n_unmatched_podcasts_notification.replace("{count}", &count.to_string()),
+                                                                                body: None,
+                                                                                episode_id: None,
+                                                                                podcast_id: None,
+                                                                                art_url: None,
+                                                                                link: Some("/settings".to_string()),
+                                                                                created_at: String::from(js_sys::Date::new_0().to_iso_string()),
+                                                                                read: false,
+                                                                                expires_at: None,
                                                                             });
-                                                                        }
+                                                                        });
                                                                     }
                                                                 }
                                                             }
@@ -194,9 +224,9 @@ pub fn navigation_handler(props: &NavigationHandlerProps) -> Html {
                         }
                     }
 
-                    // Add this check to skip authentication for the OAuth callback route
+                    // The OAuth callback and public shared-episode links work without a login.
                     let pathname = window.location().pathname().unwrap_or_default();
-                    if pathname != "/oauth/callback" {
+                    if pathname != "/oauth/callback" && !pathname.starts_with("/shared_episode/") {
                         use_check_authentication(dispatch.clone(), &current_route);
                     } else {
                         web_sys::console::log_1(&"Skipping auth check for OAuth callback".into());

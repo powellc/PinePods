@@ -31,12 +31,19 @@ pub struct CreatePlaylistRequest {
     pub play_progress_min: Option<f64>,
     pub play_progress_max: Option<f64>,
     pub time_filter_hours: Option<i32>,
+    /// Minimum episode length in **minutes** (stored, and returned by get_playlists, in seconds).
     pub min_duration: Option<i32>,
+    /// Maximum episode length in **minutes** (stored, and returned by get_playlists, in seconds).
     pub max_duration: Option<i32>,
+    /// One of date_asc, date_desc, duration_asc, duration_desc, listen_progress, completion.
+    #[schema(example = "date_desc")]
     pub sort_order: String,
     pub group_by_podcast: bool,
     pub max_episodes: Option<i32>,
     pub icon_name: String,
+    /// Only episodes with any of these labels (see `/api/data/labels`).
+    #[serde(default)]
+    pub label_ids: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -69,12 +76,19 @@ pub struct UpdatePlaylistRequest {
     pub play_progress_min: Option<f64>,
     pub play_progress_max: Option<f64>,
     pub time_filter_hours: Option<i32>,
+    /// Minimum episode length in **minutes** (stored, and returned by get_playlists, in seconds).
     pub min_duration: Option<i32>,
+    /// Maximum episode length in **minutes** (stored, and returned by get_playlists, in seconds).
     pub max_duration: Option<i32>,
+    /// One of date_asc, date_desc, duration_asc, duration_desc, listen_progress, completion.
+    #[schema(example = "date_desc")]
     pub sort_order: String,
     pub group_by_podcast: bool,
     pub max_episodes: Option<i32>,
     pub icon_name: String,
+    /// Only episodes with any of these labels (see `/api/data/labels`).
+    #[serde(default)]
+    pub label_ids: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -121,11 +135,16 @@ pub struct PodcastResponse {
     pub podcastindexid: Option<i64>,
     pub is_favorite: bool,
     pub is_video: bool,
+    pub oldest_episode_date: Option<String>,
+    pub newest_episode_date: Option<String>,
+    pub play_count: i64,
+    /// Episodes (and videos) of this podcast the user hasn't finished.
+    pub unplayed_count: i64,
 }
 
 // Lean per-subscription inputs for the recommendation taste profile (#103). Deliberately
 // selects only columns that are guaranteed to exist on the Podcasts table, avoiding the
-// heavier return_pods_extra query (which references a non-existent p.isyoutube column).
+// heavier return_pods_extra query.
 #[derive(Debug, Clone)]
 pub struct RecommendationTasteInput {
     pub podcastname: String,
@@ -212,15 +231,87 @@ pub struct QueuePodcastRequest {
     pub episode_id: i32,
     pub user_id: i32,
     pub is_youtube: bool,
-    /// Optional hint: the episode currently playing on the caller's device, so the
-    /// server can insert the new episode directly *under* it ("play next"). When
-    /// absent the episode is inserted at the top of the queue. Ignored by
-    /// remove_queued_pod. The anchor may itself be a YouTube video, hence the
-    /// companion `playing_is_youtube` flag for an unambiguous lookup.
+    /// Top or bottom of the queue; when absent, the user's default (`get_queue_add_position`).
+    /// Ignored by remove_queued_pod and queue_bump.
+    #[serde(default)]
+    pub position: Option<QueueAddPosition>,
+    /// Optional hint: the episode currently playing on the caller's device, so a
+    /// top add lands directly *under* it ("play next"). Without it the server uses
+    /// the user's active session, else the very top. The anchor may itself be a
+    /// YouTube video, hence the companion `playing_is_youtube` flag.
     #[serde(default)]
     pub playing_episode_id: Option<i32>,
     #[serde(default)]
     pub playing_is_youtube: Option<bool>,
+}
+
+/// Where Add to queue puts an episode: next in line (under whatever is playing) or last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueAddPosition {
+    Top,
+    Bottom,
+}
+
+impl QueueAddPosition {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("top") => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct QueueAddPositionSetting {
+    pub user_id: i32,
+    pub position: QueueAddPosition,
+}
+
+/// Which episode count the Podcasts page shows for each podcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PodcastCountDisplay {
+    /// Every episode of the podcast.
+    Total,
+    /// Only episodes the user hasn't finished.
+    Unplayed,
+}
+
+impl PodcastCountDisplay {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("unplayed") => Self::Unplayed,
+            _ => Self::Total,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Unplayed => "unplayed",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PodcastCountDisplaySetting {
+    pub user_id: i32,
+    pub display: PodcastCountDisplay,
+}
+
+/// Whether a podcast the user subscribes to starts with auto-queue on (#648).
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AutoQueueNewPodcastsSetting {
+    pub user_id: i32,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -255,6 +346,10 @@ pub struct NowPlayingSnapshot {
     /// Unix seconds when this snapshot was last updated (server-stamped on write).
     #[serde(default)]
     pub updated_at: i64,
+    /// Actions the device says it applies (from its `capabilities` connect
+    /// parameter). Empty means it didn't say: assume the original action set.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -397,6 +492,9 @@ pub struct PlaylistInfo {
     pub play_progress_min: Option<f64>,
     pub play_progress_max: Option<f64>,
     pub time_filter_hours: Option<i32>,
+    /// Only episodes with any of these labels.
+    #[serde(default)]
+    pub label_ids: Vec<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -404,6 +502,22 @@ pub struct PlaylistEpisodesResponse {
     pub episodes: Vec<SavedEpisode>,
     pub playlist_info: PlaylistInfo,
     pub total: i64,
+    /// Totals over every episode in the playlist; only sent with the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<PlaylistStats>,
+}
+
+/// Totals for a smart playlist, honouring its episode cap.
+#[derive(Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PlaylistStats {
+    /// Combined length of the episodes, in seconds.
+    pub total_seconds: i64,
+    /// What is left to hear once listening progress is taken off, in seconds.
+    pub remaining_seconds: i64,
+    /// How many podcasts the episodes come from.
+    pub podcast_count: i64,
+    /// Episodes that have been started but not finished.
+    pub in_progress: i64,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -505,6 +619,9 @@ pub struct BulkEpisodeActionRequest {
     pub episode_ids: Vec<i32>,
     pub user_id: i32,
     pub is_youtube: Option<bool>,
+    /// bulk_queue only: top or bottom; when absent, the user's default.
+    #[serde(default)]
+    pub position: Option<QueueAddPosition>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]

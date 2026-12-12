@@ -4,6 +4,7 @@ use crate::components::context::{NotificationState, PageLoadState};
 use crate::requests::cache;
 use crate::components::notification_center::TaskProgress;
 use crate::requests::episode::Episode;
+use crate::requests::people_req::CreditedPerson;
 use futures::StreamExt;
 use gloo::net::websocket::WebSocketError;
 use gloo::net::websocket::{futures::WebSocket, Message};
@@ -255,6 +256,114 @@ pub async fn call_update_podcast_info(
     }
 }
 
+#[derive(Serialize)]
+#[allow(dead_code)]
+struct RefreshPodcastDetailsRequest {
+    podcast_id: i32,
+    reset_edits: bool,
+}
+
+/// Read the podcast's feed again now and take its current details; `reset_edits` also hands the
+/// details the user edited back to the feed.
+#[allow(dead_code)]
+pub async fn call_refresh_podcast_details(
+    server_name: &str,
+    api_key: &str,
+    podcast_id: i32,
+    reset_edits: bool,
+) -> Result<(), Error> {
+    let url = format!("{}/api/data/refresh_podcast_details", server_name);
+    let body = serde_json::to_string(&RefreshPodcastDetailsRequest { podcast_id, reset_edits })?;
+    let response = Request::post(&url)
+        .header("Api-Key", api_key)
+        .header("Content-Type", "application/json")
+        .body(body)?
+        .send()
+        .await?;
+    cache::invalidate_prefix(&format!("{}/api/data/get_podcast_details", server_name));
+    cache::invalidate_prefix(&format!("{}/api/data/return_pods", server_name));
+    if response.ok() {
+        Ok(())
+    } else {
+        let message = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| response.status_text());
+        Err(Error::msg(message))
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Debug, Clone)]
+pub struct PodcastRefreshResult {
+    /// `refreshed`, `throttled` or `failed`.
+    pub status: String,
+    pub detail: Option<String>,
+    pub new_episodes: Vec<serde_json::Value>,
+}
+
+#[allow(dead_code)]
+async fn error_detail(response: gloo_net::http::Response) -> Error {
+    let status = response.status_text();
+    let message = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v["detail"].as_str().or(v["message"].as_str()).map(str::to_string))
+        .unwrap_or(status);
+    Error::msg(message)
+}
+
+#[allow(dead_code)]
+/// Check one podcast for new episodes now (feed, YouTube channel or local folder).
+pub async fn call_refresh_podcast(server_name: &str, api_key: &str, podcast_id: i32) -> Result<PodcastRefreshResult, Error> {
+    let url = format!("{}/api/data/podcast/{}/refresh", server_name, podcast_id);
+    let response = Request::post(&url).header("Api-Key", api_key).send().await?;
+    cache::invalidate_prefix(&format!("{}/api/data/get_podcast_details", server_name));
+    cache::invalidate_prefix(&format!("{}/api/data/return_pods", server_name));
+    if response.ok() {
+        Ok(response.json().await?)
+    } else {
+        Err(error_detail(response).await)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize)]
+struct AutoRefresh {
+    auto_refresh: bool,
+}
+
+#[allow(dead_code)]
+/// Whether the scheduled refresh and Refresh all check this podcast.
+pub async fn call_get_auto_refresh(server_name: &str, api_key: &str, podcast_id: i32) -> Result<bool, Error> {
+    let url = format!("{}/api/data/podcast/{}/auto_refresh", server_name, podcast_id);
+    let response = Request::get(&url).header("Api-Key", api_key).send().await?;
+    if response.ok() {
+        Ok(response.json::<AutoRefresh>().await?.auto_refresh)
+    } else {
+        Err(error_detail(response).await)
+    }
+}
+
+#[allow(dead_code)]
+pub async fn call_set_auto_refresh(server_name: &str, api_key: &str, podcast_id: i32, auto_refresh: bool) -> Result<(), Error> {
+    let url = format!("{}/api/data/podcast/{}/auto_refresh", server_name, podcast_id);
+    let response = Request::put(&url)
+        .header("Api-Key", api_key)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&AutoRefresh { auto_refresh })?)?
+        .send()
+        .await?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(error_detail(response).await)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RemovePodcastValues {
     pub podcast_id: i32,
@@ -493,11 +602,24 @@ pub struct PodcastExtra {
     #[serde(default)]
     pub oldest_episode_date: Option<String>,
     #[serde(default)]
+    pub newest_episode_date: Option<String>,
+    #[serde(default)]
     pub is_youtube: bool,
     #[serde(default)]
     pub is_video: bool,
     #[serde(default)]
     pub is_favorite: bool,
+    /// Episodes the user hasn't finished; None from servers that don't report it.
+    #[serde(default)]
+    pub unplayed_count: Option<i32>,
+}
+
+impl PodcastExtra {
+    /// The count the Podcasts page shows: unplayed when asked and known, else the total.
+    pub fn shown_count(&self, unplayed: bool) -> i32 {
+        let unplayed_count = if unplayed { self.unplayed_count } else { None };
+        unplayed_count.or(self.episodecount).unwrap_or(0)
+    }
 }
 
 impl From<Podcast> for PodcastExtra {
@@ -519,9 +641,11 @@ impl From<Podcast> for PodcastExtra {
             play_count: 0,
             episodes_played: 0,
             oldest_episode_date: None,
+            newest_episode_date: None,
             is_youtube,
             is_video: podcast.is_video,
             is_favorite: podcast.is_favorite,
+            unplayed_count: None,
         }
     }
 }
@@ -711,6 +835,65 @@ pub async fn call_check_episode_in_db(
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ResolvedFeedEpisode {
+    pub episode_id: i32,
+    pub podcast_id: i32,
+    pub subscribed: bool,
+}
+
+/// The server's id for an episode of any feed, subscribed or not, so it can be played with
+/// progress kept, queued, saved, downloaded or transcribed.
+pub async fn call_resolve_feed_episode(
+    server: &str,
+    api_key: &str,
+    user_id: i32,
+    feed_url: &str,
+    episode_url: &str,
+    episode_title: &str,
+) -> Result<ResolvedFeedEpisode, anyhow::Error> {
+    let body = serde_json::json!({
+        "user_id": user_id,
+        "feed_url": feed_url,
+        "episode_url": episode_url,
+        "episode_title": episode_title,
+    });
+    let resp = Request::post(&format!("{}/api/data/resolve_feed_episode", server))
+        .header("Api-Key", api_key)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())?
+        .send()
+        .await
+        .context("Network Request Error")?;
+    if resp.ok() {
+        Ok(resp.json::<ResolvedFeedEpisode>().await.context("Response Parsing Error")?)
+    } else {
+        Err(anyhow::anyhow!("Error resolving episode: {}", resp.status_text()))
+    }
+}
+
+/// Whether `episode` comes straight from a feed (no server id yet) and can be resolved.
+pub fn is_resolvable_feed_episode(episode: &crate::requests::episode::Episode) -> bool {
+    episode.episodeid <= 0
+        && !episode.is_youtube
+        && !episode.feedurl.is_empty()
+        && !episode.feedurl.starts_with("local://")
+}
+
+/// `episode` with its server ids filled in, for an episode straight from a feed.
+pub async fn resolve_feed_episode(
+    server: &str,
+    api_key: &str,
+    user_id: i32,
+    episode: &crate::requests::episode::Episode,
+) -> Result<crate::requests::episode::Episode, anyhow::Error> {
+    let r = call_resolve_feed_episode(server, api_key, user_id, &episode.feedurl, &episode.episodeurl, &episode.episodetitle).await?;
+    let mut resolved = episode.clone();
+    resolved.episodeid = r.episode_id;
+    resolved.podcastid = r.podcast_id;
+    Ok(resolved)
+}
+
 // Queue calls
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -725,6 +908,9 @@ pub struct QueuePodcastRequest {
     pub playing_episode_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playing_is_youtube: Option<bool>,
+    /// "top" or "bottom"; absent uses the user's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
 }
 
 // Define a struct to match the response JSON structure
@@ -1319,6 +1505,8 @@ pub struct PodcastDownloadSummary {
     pub podcastname: String,
     pub artworkurl: Option<String>,
     pub episode_count: i64,
+    #[serde(default)]
+    pub total_size: i64,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
@@ -1364,6 +1552,8 @@ pub async fn call_get_podcast_download_summary(
         .map_err(|_| anyhow::Error::msg("Failed to deserialize podcast download summary"))
 }
 
+/// One page of downloads; `podcast_id` 0 lists every podcast.
+#[allow(clippy::too_many_arguments)]
 pub async fn call_get_podcast_downloads_paged(
     server_name: &str,
     api_key: &Option<String>,
@@ -1373,9 +1563,11 @@ pub async fn call_get_podcast_downloads_paged(
     offset: i64,
     search: &str,
     filter: &str,
+    sort_by: &str,
+    sort_order: &str,
 ) -> Result<DownloadsPage, anyhow::Error> {
     let url = format!(
-        "{}/api/data/podcast_downloads_paged/{}/{}?limit={}&offset={}&search={}&filter={}",
+        "{}/api/data/podcast_downloads_paged/{}/{}?limit={}&offset={}&search={}&filter={}&sort_by={}&sort_order={}",
         server_name,
         user_id,
         podcast_id,
@@ -1383,15 +1575,12 @@ pub async fn call_get_podcast_downloads_paged(
         offset,
         urlencoding::encode(search),
         filter,
+        sort_by,
+        sort_order,
     );
     let api_key_ref = api_key
         .as_deref()
         .ok_or_else(|| anyhow::Error::msg("API key is missing"))?;
-    const TTL: f64 = 120_000.0;
-    if let Some(cached) = cache::get(&url, TTL) {
-        return serde_json::from_str::<DownloadsPage>(&cached)
-            .map_err(|_| anyhow::Error::msg("Failed to deserialize podcast downloads page"));
-    }
     let response = Request::get(&url)
         .header("Api-Key", api_key_ref)
         .send()
@@ -1403,7 +1592,6 @@ pub async fn call_get_podcast_downloads_paged(
         )));
     }
     let text = response.text().await?;
-    cache::set(url, text.clone());
     serde_json::from_str::<DownloadsPage>(&text)
         .map_err(|_| anyhow::Error::msg("Failed to deserialize podcast downloads page"))
 }
@@ -1740,22 +1928,11 @@ pub struct Transcript {
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub struct Person {
-    pub name: String,
-    pub role: Option<String>,
-    pub group: Option<String>,
-    pub img: Option<String>,
-    pub href: Option<String>,
-    pub id: Option<i32>,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
-#[serde(rename_all = "snake_case")]
 pub struct Podcasting2Data {
     pub chapters: Vec<Chapter>,
     pub transcripts: Vec<Transcript>,
-    pub people: Vec<Person>,
+    #[serde(default)]
+    pub people: Vec<CreditedPerson>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1837,7 +2014,10 @@ pub struct Value {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub struct Podcasting2PodData {
-    pub people: Vec<Person>,
+    #[serde(default)]
+    pub people: Vec<CreditedPerson>,
+    #[serde(default)]
+    pub guests: Vec<CreditedPerson>,
     pub podroll: Vec<PodrollItem>,
     pub funding: Vec<Funding>,
     pub value: Vec<Value>,
@@ -2243,6 +2423,8 @@ pub async fn call_mark_episode_completed(
         .await?;
 
     if response.ok() {
+        // The podcast list's unplayed counts change with completion.
+        cache::invalidate_prefix(&format!("{}/api/data/return_pods", server_name));
         let response_body: MarkEpisodeCompletedResponse =
             response.json().await.map_err(|e| anyhow::Error::new(e))?;
         Ok(response_body.detail)
@@ -2280,6 +2462,8 @@ pub async fn call_mark_episode_uncompleted(
         .await?;
 
     if response.ok() {
+        // The podcast list's unplayed counts change with completion.
+        cache::invalidate_prefix(&format!("{}/api/data/return_pods", server_name));
         let response_body: MarkEpisodeCompletedResponse =
             response.json().await.map_err(|e| anyhow::Error::new(e))?;
         Ok(response_body.detail)
@@ -2302,6 +2486,9 @@ pub struct BulkEpisodeActionRequest {
     pub episode_ids: Vec<i32>,
     pub user_id: i32,
     pub is_youtube: Option<bool>,
+    /// bulk_queue only: "top" or "bottom"; absent uses the user's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -2334,6 +2521,8 @@ pub async fn call_bulk_mark_episodes_completed(
         .await?;
 
     if response.ok() {
+        // The podcast list's unplayed counts change with completion.
+        cache::invalidate_prefix(&format!("{}/api/data/return_pods", server_name));
         let response_body: BulkEpisodeActionResponse =
             response.json().await.map_err(|e| anyhow::Error::new(e))?;
         Ok(response_body.message)
@@ -3414,9 +3603,50 @@ pub struct SkipSegment {
     pub status: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
-struct SkipSegmentsResponse {
-    segments: Vec<SkipSegment>,
+/// The copy of the audio ad times were detected on.
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct AnalyzedAudio {
+    #[serde(default)]
+    pub duration: Option<f64>,
+    /// `download` or `stream`.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// How the user's playback copy relates to the copy ads were detected on.
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct AdAudio {
+    #[serde(default)]
+    pub analyzed: Option<AnalyzedAudio>,
+    /// `match` (the user's server download is that copy), `mismatch`, `none` (no server
+    /// download) or `unknown`.
+    #[serde(default)]
+    pub download: String,
+}
+
+impl AdAudio {
+    /// Whether ad times can be trusted on what is playing: the user's server download when it is
+    /// the analyzed copy, otherwise a copy whose length matches the analyzed one (dynamically
+    /// inserted ads usually change the length). `duration` is the player's, NaN/0 while unknown.
+    pub fn fits(&self, duration: f64, playing_server_copy: bool) -> bool {
+        if self.download == "match" && playing_server_copy {
+            return true;
+        }
+        match self.analyzed.as_ref().and_then(|a| a.duration) {
+            Some(expected) if expected > 0.0 => {
+                duration.is_finite() && duration > 0.0
+                    && (duration - expected).abs() <= (expected * 0.003).max(2.0)
+            }
+            _ => true,
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SkipSegmentsInfo {
+    pub segments: Vec<SkipSegment>,
+    #[serde(default)]
+    pub ad_audio: Option<AdAudio>,
 }
 
 pub async fn call_get_episode_skip_segments(
@@ -3424,7 +3654,7 @@ pub async fn call_get_episode_skip_segments(
     api_key: &Option<String>,
     user_id: i32,
     episode_id: i32,
-) -> Result<Vec<SkipSegment>, Error> {
+) -> Result<SkipSegmentsInfo, Error> {
     let url = format!(
         "{}/api/data/episode_skip_segments?episode_id={}&user_id={}",
         server_name, episode_id, user_id
@@ -3439,8 +3669,7 @@ pub async fn call_get_episode_skip_segments(
         .await?;
 
     if response.ok() {
-        let data: SkipSegmentsResponse = response.json().await?;
-        Ok(data.segments)
+        Ok(response.json().await?)
     } else {
         let error_text = response
             .text()
@@ -3573,6 +3802,35 @@ pub async fn call_transcribe_episode(
     }
 }
 
+/// Queue transcriptions for several episodes; the server runs them one at a time.
+/// Returns the server's summary message.
+pub async fn call_bulk_transcribe_episodes(
+    server_name: &str,
+    api_key: &Option<String>,
+    episode_ids: Vec<i32>,
+    user_id: i32,
+) -> Result<String, Error> {
+    let url = format!("{}/api/data/bulk_transcribe_episodes", server_name);
+    let api_key_ref = api_key
+        .as_deref()
+        .ok_or_else(|| anyhow::Error::msg("API key is missing"))?;
+    let body = serde_json::json!({ "episode_ids": episode_ids, "user_id": user_id, "force": false });
+    let response = Request::post(&url)
+        .header("Content-Type", "application/json")
+        .header("Api-Key", api_key_ref)
+        .body(body.to_string())?
+        .send()
+        .await?;
+    let text = response.text().await.unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    if response.ok() {
+        Ok(json["detail"].as_str().unwrap_or("Transcriptions queued").to_string())
+    } else {
+        let msg = json["message"].as_str().map(str::to_string).unwrap_or(text);
+        Err(Error::msg(format!("Failed to queue transcriptions: {}", msg)))
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct StoredTranscript {
     pub source: String,
@@ -3609,6 +3867,25 @@ pub async fn call_get_episode_transcript(
     } else {
         Ok(None)
     }
+}
+
+/// The generated transcript as a file: format is "srt", "vtt" or "txt".
+pub async fn call_export_episode_transcript(
+    server_name: &str,
+    api_key: &str,
+    user_id: i32,
+    episode_id: i32,
+    format: &str,
+) -> Result<String, Error> {
+    let url = format!(
+        "{}/api/data/episode_transcript_export?episode_id={}&user_id={}&format={}",
+        server_name, episode_id, user_id, format
+    );
+    let response = Request::get(&url).header("Api-Key", api_key).send().await?;
+    if !response.ok() {
+        return Err(Error::msg(format!("Transcript download failed: {}", response.status_text())));
+    }
+    Ok(response.text().await?)
 }
 
 #[derive(Serialize, Debug)]
@@ -3677,6 +3954,41 @@ pub struct AiStatus {
     pub transcription_ready: bool,
     #[serde(default)]
     pub ad_removal_ready: bool,
+    #[serde(default)]
+    pub downloads_enabled: bool,
+    /// Admin switch; when off every AI feature is hidden and `available` is false.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The AI container answers, whatever the admin switch says.
+    #[serde(default)]
+    pub connected: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn call_set_ai_enabled(
+    server_name: &str,
+    api_key: &Option<String>,
+    enabled: bool,
+) -> Result<(), Error> {
+    let url = format!("{}/api/data/ai_enabled", server_name);
+    let api_key_ref = api_key
+        .as_deref()
+        .ok_or_else(|| anyhow::Error::msg("API key is missing"))?;
+    let response = Request::post(&url)
+        .header("Api-Key", api_key_ref)
+        .header("Content-Type", "application/json")
+        .body(serde_json::json!({ "enabled": enabled }).to_string())?
+        .send()
+        .await?;
+    if response.ok() {
+        Ok(())
+    } else {
+        let text = response.text().await.unwrap_or_default();
+        Err(Error::msg(text))
+    }
 }
 
 pub async fn call_get_ai_status_full(
@@ -3700,20 +4012,24 @@ pub struct DetectAdsRequest {
     pub episode_id: i32,
     pub user_id: i32,
     pub force: bool,
+    pub download_first: bool,
 }
 
+/// Start ad detection. With `download_first`, an episode that isn't on the server is downloaded
+/// there first and ads are detected on that copy.
 pub async fn call_detect_ads(
     server_name: &str,
     api_key: &Option<String>,
     episode_id: i32,
     user_id: i32,
     force: bool,
+    download_first: bool,
 ) -> Result<(), Error> {
     let url = format!("{}/api/data/detect_ads", server_name);
     let api_key_ref = api_key
         .as_deref()
         .ok_or_else(|| anyhow::Error::msg("API key is missing"))?;
-    let body = serde_json::to_string(&DetectAdsRequest { episode_id, user_id, force })?;
+    let body = serde_json::to_string(&DetectAdsRequest { episode_id, user_id, force, download_first })?;
     let response = Request::post(&url)
         .header("Content-Type", "application/json")
         .header("Api-Key", api_key_ref)
@@ -5001,12 +5317,31 @@ pub async fn call_subscribe_to_channel(
             .context("Response Parsing Error")
     } else {
         let status = resp.status();
-        let error_text = resp.text().await.unwrap_or_default();
-        Err(anyhow::anyhow!(
-            "Error subscribing to channel. Status: {}, Error: {}",
-            status,
-            error_text
-        ))
+        let body = resp.text().await.unwrap_or_default();
+        Err(anyhow::anyhow!(server_error_text(status, &body)))
+    }
+}
+
+/// The readable part of an API error body (`{"error": "Service unavailable", "message":
+/// "Service unavailable: <reason>"}` gives `<reason>`), falling back to the HTTP status.
+pub fn server_error_text(status: u16, body: &str) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let field = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    match (field("message").or_else(|| field("detail")), field("error")) {
+        (Some(message), Some(kind)) => message
+            .strip_prefix(&format!("{kind}: "))
+            .map(str::to_string)
+            .unwrap_or(message),
+        (Some(message), None) => message,
+        (None, Some(kind)) => kind,
+        (None, None) if !body.trim().is_empty() && body.len() < 300 => body.trim().to_string(),
+        (None, None) => format!("HTTP {status}"),
     }
 }
 
@@ -5142,7 +5477,7 @@ pub async fn call_update_episode_duration(
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct HomePodcast {
     pub podcastid: i32,
     pub podcastname: String,
@@ -5160,13 +5495,13 @@ pub struct HomePodcast {
     pub total_listen_time: Option<i32>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct WeeklyStats {
     pub seconds_listened: i64,
     pub episodes_completed: i32,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct HomeOverview {
     pub recent_episodes: Vec<Episode>,
     pub in_progress_episodes: Vec<Episode>,
@@ -5236,13 +5571,13 @@ pub async fn call_get_home_overview(
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PlaylistEpisode {
     pub title: String,
     pub artwork: String,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Playlist {
     pub playlist_id: i32,
     pub user_id: i32,
@@ -5263,6 +5598,8 @@ pub struct Playlist {
     pub episode_count: Option<i32>,
     pub preview_episodes: Vec<PlaylistEpisode>,
     pub icon_name: Option<String>,
+    #[serde(default)]
+    pub label_ids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -5331,6 +5668,7 @@ pub struct CreatePlaylistRequest {
     pub play_progress_min: Option<f32>,
     pub play_progress_max: Option<f32>,
     pub time_filter_hours: Option<i32>,
+    pub label_ids: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -5431,6 +5769,7 @@ pub struct UpdatePlaylistRequest {
     pub play_progress_min: Option<f32>,
     pub play_progress_max: Option<f32>,
     pub time_filter_hours: Option<i32>,
+    pub label_ids: Option<Vec<i32>>,
 }
 
 #[allow(dead_code)]
@@ -5464,11 +5803,22 @@ pub struct PlaylistEpisodesResponse {
     pub playlist_info: PlaylistInfo,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PlaylistFeedPage {
     pub episodes: Vec<Episode>,
     pub playlist_info: PlaylistInfo,
     pub total: i64,
+    /// Totals for the whole playlist; the server sends them with the first page.
+    #[serde(default)]
+    pub stats: Option<PlaylistStats>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct PlaylistStats {
+    pub total_seconds: i64,
+    pub remaining_seconds: i64,
+    pub podcast_count: i64,
+    pub in_progress: i64,
 }
 
 pub async fn call_get_playlist_episodes_paged(
@@ -5496,7 +5846,7 @@ pub async fn call_get_playlist_episodes_paged(
         .map_err(|e| anyhow::anyhow!("Failed to deserialize playlist page: {}", e))
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PlaylistInfo {
     pub name: String,
     pub description: Option<String>,
@@ -5515,6 +5865,8 @@ pub struct PlaylistInfo {
     pub play_progress_min: Option<f32>,
     pub play_progress_max: Option<f32>,
     pub time_filter_hours: Option<i32>,
+    #[serde(default)]
+    pub label_ids: Vec<i32>,
 }
 
 #[allow(dead_code)]
@@ -5557,6 +5909,7 @@ pub async fn call_get_playlist_episodes(
                     play_progress_min: None,
                     play_progress_max: None,
                     time_filter_hours: None,
+                    label_ids: Vec::new(),
                 },
                 episodes: vec![],
             });
@@ -5599,8 +5952,12 @@ pub async fn call_get_rss_key(
     server_name: &str,
     api_key: &Option<String>,
     user_id: i32,
+    podcast_id: Option<i32>,
 ) -> Result<String, anyhow::Error> {
-    let url = format!("{}/api/data/get_rss_key?user_id={}", server_name, user_id);
+    let mut url = format!("{}/api/data/get_rss_key?user_id={}", server_name, user_id);
+    if let Some(podcast_id) = podcast_id {
+        url.push_str(&format!("&podcast_id={}", podcast_id));
+    }
 
     let api_key_ref = api_key
         .as_deref()
@@ -5769,7 +6126,7 @@ pub async fn call_get_merged_podcasts(
 
 // ---- Collections ----------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Collection {
     pub collection_id: i32,
     pub user_id: i32,
@@ -5951,6 +6308,29 @@ pub async fn call_add_episode_to_collection(
     }
 }
 
+/// Add several episodes, each `(episode_id, is_youtube)`, to one collection.
+pub async fn call_bulk_add_to_collection(
+    server: &str,
+    api_key: &str,
+    user_id: i32,
+    collection_id: i32,
+    episodes: &[(i32, bool)],
+) -> Result<(), Error> {
+    let endpoint = format!("{}/api/data/collections/bulk_add", server);
+    let body = serde_json::json!({ "user_id": user_id, "collection_id": collection_id, "episodes": episodes });
+    let response = Request::post(&endpoint)
+        .header("Api-Key", api_key)
+        .json(&body)?
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Network request failed: {}", e))?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("Server returned error: {}", response.status()))
+    }
+}
+
 pub async fn call_remove_episode_from_collection(
     server: &str,
     api_key: &str,
@@ -6069,4 +6449,142 @@ pub async fn call_set_collection_add_ui(
     } else {
         Err(anyhow::anyhow!("Server returned error: {}", response.status()))
     }
+}
+
+/// Which new videos a YouTube channel subscription adds. `None` means no limit.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct YouTubeVideoFilter {
+    pub min_minutes: Option<i32>,
+    pub max_minutes: Option<i32>,
+    pub title_contains: Option<String>,
+}
+
+pub async fn call_get_youtube_video_filter(
+    server_name: &str,
+    api_key: &str,
+    podcast_id: i32,
+    user_id: i32,
+) -> Result<YouTubeVideoFilter, Error> {
+    let url = format!(
+        "{}/api/data/youtube_video_filter?podcast_id={}&user_id={}",
+        server_name, podcast_id, user_id
+    );
+    let response = Request::get(&url).header("Api-Key", api_key).send().await?;
+    if !response.ok() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(anyhow::Error::msg(crate::components::gen_funcs::format_error_message(&text)));
+    }
+    Ok(response.json().await?)
+}
+
+/// Saves the filter and returns it as the server stored it (blank fields cleared).
+pub async fn call_update_youtube_video_filter(
+    server_name: &str,
+    api_key: &str,
+    podcast_id: i32,
+    user_id: i32,
+    filter: &YouTubeVideoFilter,
+) -> Result<YouTubeVideoFilter, Error> {
+    let url = format!("{}/api/data/update_youtube_video_filter", server_name);
+    let body = serde_json::json!({
+        "podcast_id": podcast_id,
+        "user_id": user_id,
+        "min_minutes": filter.min_minutes,
+        "max_minutes": filter.max_minutes,
+        "title_contains": filter.title_contains,
+    });
+    let response = Request::post(&url)
+        .header("Api-Key", api_key)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())?
+        .send()
+        .await?;
+    if !response.ok() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(anyhow::Error::msg(crate::components::gen_funcs::format_error_message(&text)));
+    }
+    Ok(response.json().await?)
+}
+
+// ---- Delete server downloads when an episode is finished ----
+
+#[derive(Deserialize, Debug)]
+struct AutoDeleteOnCompleteResponse {
+    enabled: bool,
+    #[serde(default)]
+    customized: bool,
+}
+
+async fn post_json_ok<T: Serialize>(
+    url: &str,
+    api_key: &Option<String>,
+    body: &T,
+) -> Result<gloo_net::http::Response, Error> {
+    let api_key_ref = api_key
+        .as_deref()
+        .ok_or_else(|| anyhow::Error::msg("API key is missing"))?;
+    let response = Request::post(url)
+        .header("Api-Key", api_key_ref)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(body)?)?
+        .send()
+        .await?;
+    if response.ok() {
+        Ok(response)
+    } else {
+        let error_text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "Failed to read error message".to_string());
+        Err(Error::msg(error_text))
+    }
+}
+
+/// The user's default (`podcast_id` None), or a podcast's effective value; returns
+/// `(enabled, customized)`.
+pub async fn call_get_auto_delete_on_complete(
+    server_name: &str,
+    api_key: &Option<String>,
+    user_id: i32,
+    podcast_id: Option<i32>,
+) -> Result<(bool, bool), Error> {
+    let url = format!("{}/api/data/get_auto_delete_on_complete", server_name);
+    let body = serde_json::json!({ "user_id": user_id, "podcast_id": podcast_id });
+    let data: AutoDeleteOnCompleteResponse = post_json_ok(&url, api_key, &body).await?.json().await?;
+    Ok((data.enabled, data.customized))
+}
+
+pub async fn call_set_auto_delete_on_complete_user(
+    server_name: &str,
+    api_key: &Option<String>,
+    user_id: i32,
+    enabled: bool,
+) -> Result<(), Error> {
+    let url = format!("{}/api/data/user/set_auto_delete_on_complete", server_name);
+    let body = serde_json::json!({ "user_id": user_id, "enabled": enabled });
+    post_json_ok(&url, api_key, &body).await.map(|_| ())
+}
+
+pub async fn call_set_use_gravatar(
+    server_name: &str,
+    api_key: &Option<String>,
+    user_id: i32,
+    enabled: bool,
+) -> Result<(), Error> {
+    let url = format!("{}/api/data/user/set_use_gravatar", server_name);
+    let body = serde_json::json!({ "user_id": user_id, "enabled": enabled });
+    post_json_ok(&url, api_key, &body).await.map(|_| ())
+}
+
+/// `enabled` None goes back to the user's default.
+pub async fn call_set_podcast_auto_delete_on_complete(
+    server_name: &str,
+    api_key: &Option<String>,
+    user_id: i32,
+    podcast_id: i32,
+    enabled: Option<bool>,
+) -> Result<(), Error> {
+    let url = format!("{}/api/data/podcast/set_auto_delete_on_complete", server_name);
+    let body = serde_json::json!({ "user_id": user_id, "podcast_id": podcast_id, "enabled": enabled });
+    post_json_ok(&url, api_key, &body).await.map(|_| ())
 }

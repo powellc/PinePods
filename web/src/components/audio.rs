@@ -1,38 +1,37 @@
 use crate::components::context::{AppState, EpisodeDetailState, EpisodeNavigationState, EpisodeStatusState, PodcastFeedState, UIState};
-#[cfg(not(feature = "server_build"))]
 use crate::components::context::NotificationState;
 use crate::components::gen_components::{EpisodeModal, FallbackImage};
 use crate::components::gen_funcs::format_time_rm_hour;
-#[cfg(not(feature = "server_build"))]
-use crate::pages::downloads_tauri::start_local_file_server;
+use crate::components::people::{PeopleLayout, PeopleStrip};
+use crate::components::player_ui::{ProgressLine, SeekBar, SpeedControl, VolumeControl};
+use crate::requests::people_req::call_get_episode_people;
 use crate::requests::episode::Episode;
 use crate::requests::setting_reqs::call_get_default_volume;
 use crate::requests::pod_req::call_get_episode_id;
 use crate::requests::pod_req::FetchPodcasting2DataRequest;
 use crate::requests::pod_req::{
-    call_add_history, call_check_episode_in_db, call_fetch_podcasting_2_data,
+    call_check_episode_in_db, call_fetch_podcasting_2_data,
     call_get_episode_skip_segments,
     call_get_auto_play_next_status, call_get_next_playlist_episode, call_get_next_podcast_episode,
-    call_get_episode_metadata, call_get_play_episode_details, call_get_podcast_id_from_ep,
+    call_get_play_episode_details, call_get_podcast_id_from_ep,
     call_get_queued_episodes,
-    call_increment_listen_time, call_increment_played, call_mark_episode_completed,
-    call_move_queue_episode_to_top, call_record_listen_duration,
-    call_update_episode_duration, EpisodeRequest, HistoryAddRequest, MarkEpisodeCompletedRequest,
-    QueuePodcastRequest, RecordListenDurationRequest, UpdateEpisodeDurationRequest,
+    call_increment_played,
+    call_move_queue_episode_to_top,
+    call_update_episode_duration,
+    QueuePodcastRequest, UpdateEpisodeDurationRequest,
 };
 use gloo_timers::callback::Interval;
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use std::cell::Cell;
-#[cfg(not(feature = "server_build"))]
-use std::path::Path;
 use std::rc::Rc;
 use std::string::String;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{window, HtmlAudioElement, HtmlElement, HtmlInputElement, TouchEvent};
+use web_sys::{window, HtmlAudioElement, HtmlElement};
 use yew::prelude::*;
+use crate::components::modal::Modal;
 use yew::{function_component, html, Callback, Html};
 use yew_router::history::{BrowserHistory, History};
 use yewdux::prelude::*;
@@ -55,116 +54,6 @@ pub struct AudioPlayerProps {
     pub is_video: bool,
 }
 
-#[derive(Properties, PartialEq)]
-pub struct PlaybackControlProps {
-    pub speed: f64,
-    pub on_speed_change: Callback<f64>,
-}
-
-#[function_component(PlaybackControl)]
-pub fn playback_control(props: &PlaybackControlProps) -> Html {
-    let is_open = use_state(|| false);
-    let toggle_open = {
-        let is_open = is_open.clone();
-        Callback::from(move |_: MouseEvent| {
-            is_open.set(!*is_open);
-        })
-    };
-    let on_speed_change = {
-        let on_speed_change = props.on_speed_change.clone();
-        Callback::from(move |e: InputEvent| {
-            let input: HtmlInputElement = e.target_unchecked_into();
-            if let Ok(speed) = input.value().parse::<f64>() {
-                on_speed_change.emit(speed);
-            }
-        })
-    };
-
-    // Format the playback speed to show just one decimal place
-    let display_speed = format!("{:.1}x", props.speed);
-
-    html! {
-        <div class="speed-control-container">
-            <button
-                onclick={toggle_open}
-                class="player-btn"
-            >
-                <i class="ph ph-speedometer"></i>
-            </button>
-            <div class={classes!("speed-slider-container", "item_container-bg", (*is_open).then(|| "visible"))}>
-                <div class="speed-control-content item_container-bg">
-                    <div class="speed-text">
-                        {display_speed}
-                    </div>
-                    <input
-                        type="range"
-                        class="speed-slider"
-                        min="0.5"
-                        max="2.0"
-                        step="0.1"
-                        value={props.speed.to_string()}
-                        oninput={on_speed_change}
-                    />
-                </div>
-            </div>
-        </div>
-    }
-}
-
-#[derive(Properties, PartialEq)]
-pub struct VolumeControlProps {
-    pub volume: f64,
-    pub on_volume_change: Callback<f64>,
-}
-
-#[function_component(VolumeControl)]
-pub fn volume_control(props: &VolumeControlProps) -> Html {
-    let is_open = use_state(|| false);
-
-    let toggle_open = {
-        let is_open = is_open.clone();
-        Callback::from(move |_: MouseEvent| {
-            is_open.set(!*is_open);
-        })
-    };
-
-    let on_volume_change = {
-        let on_volume_change = props.on_volume_change.clone();
-        Callback::from(move |e: InputEvent| {
-            let input: HtmlInputElement = e.target_unchecked_into();
-            if let Ok(volume) = input.value().parse::<f64>() {
-                on_volume_change.emit(volume);
-            }
-        })
-    };
-
-    html! {
-        <div class="volume-control-container">
-            <button
-                onclick={toggle_open}
-                class="player-btn"
-            >
-                <i class="ph ph-speaker-high"></i>
-            </button>
-
-            <div class={classes!("volume-slider-container", (*is_open).then(|| "visible"))}>
-                <div class="volume-text">
-                    {format!("{}%", (props.volume as i32))}
-                </div>
-                <input
-                    type="range"
-                    class="volume-slider"
-                    min="0"
-                    max="100"
-                    step="1"
-                    value={props.volume.to_string()}
-                    oninput={on_volume_change}
-                />
-            </div>
-        </div>
-    }
-}
-
 #[function_component(AudioPlayer)]
 pub fn audio_player(props: &AudioPlayerProps) -> Html {
     let (i18n, _) = use_translation();
@@ -172,6 +61,14 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
     let video_container_ref = use_node_ref();
     let (state, _dispatch) = use_store::<AppState>();
     let (audio_state, _audio_dispatch) = use_store::<UIState>();
+    crate::components::media_session::use_media_session(
+        props.episode_id,
+        props.title.clone(),
+        props.episode.podcastname.clone(),
+        props.artwork_url.clone(),
+        audio_state.audio_playing.unwrap_or(false),
+        audio_state.playback_speed,
+    );
     let show_modal = use_state(|| false);
 
     // Memoize the audio playing state to reduce re-renders
@@ -182,7 +79,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
 
     // Capture i18n strings before they get moved
     let i18n_chapters = i18n.t("audio.chapters").to_string();
-    let i18n_close_modal = i18n.t("common.close_modal").to_string();
     let i18n_no_audio_playing = i18n.t("audio.no_audio_playing").to_string();
     let i18n_no_chapters_available = i18n.t("audio.no_chapters_available").to_string();
     let _i18n_shownotes = i18n.t("audio.shownotes").to_string();
@@ -194,7 +90,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
     };
 
     // Add error handling state
-    let last_playback_position = use_state(|| 0.0);
 
     // Local state for current time to avoid triggering global re-renders every second
     let current_time_local = use_state(|| 0.0);
@@ -246,59 +141,10 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
         });
     }
 
-    // Add periodic state saving
-    {
-        let props = props.clone();
-        let audio_ref = audio_ref.clone();
-        let last_position = last_playback_position.clone();
-
-        use_effect_with((), move |_| {
-            let props = props.clone();
-            let audio_ref = audio_ref.clone();
-            let last_position = last_position.clone();
-
-            let interval = Interval::new(5000, move || {
-                if let Some(audio) = audio_ref.cast::<HtmlAudioElement>() {
-                    last_position.set(audio.current_time());
-
-                    if let Some(window) = web_sys::window() {
-                        if let Ok(Some(storage)) = window.local_storage() {
-                            let _ = storage.set_item(
-                                &format!("audio_position_{}", props.episode_id),
-                                &audio.current_time().to_string(),
-                            );
-                        }
-                    }
-                }
-            });
-
-            move || {
-                interval.cancel();
-            }
-        });
-    }
-
-    // Restore previous state on mount
-    use_effect_with((), {
-        let audio_ref = audio_ref.clone();
-        let props = props.clone();
-
-        move |_| {
-            if let Some(window) = web_sys::window() {
-                if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(position)) =
-                        storage.get_item(&format!("audio_position_{}", props.episode_id))
-                    {
-                        if let Ok(position) = position.parse::<f64>() {
-                            if let Some(audio) = audio_ref.cast::<HtmlAudioElement>() {
-                                audio.set_current_time(position);
-                            }
-                        }
-                    }
-                }
-            }
-            || ()
-        }
+    // Progress is recorded by one page-wide recorder (see `progress`).
+    use_effect_with((), |_| {
+        crate::components::progress::start();
+        || ()
     });
 
     let user_id = state.user_details.as_ref().map(|ud| ud.UserID.clone());
@@ -398,85 +244,15 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
         })
     };
 
-    // Touch drag functionality for mobile
-    let touch_start_y = use_state(|| None::<i32>);
-    let is_dragging = use_state(|| false);
-    let drag_offset = use_state(|| 0i32);
-
-    let on_touch_start = {
-        let touch_start_y = touch_start_y.clone();
-        let is_dragging = is_dragging.clone();
-        let drag_offset = drag_offset.clone();
-
-        Callback::from(move |event: TouchEvent| {
-            if let Some(touch) = event.touches().get(0) {
-                touch_start_y.set(Some(touch.client_y()));
-                is_dragging.set(true);
-                drag_offset.set(0);
-                event.prevent_default(); // Prevent scrolling from the start
-            }
-        })
-    };
-
-    let on_touch_move = {
-        let touch_start_y = touch_start_y.clone();
-        let is_dragging = is_dragging.clone();
-        let drag_offset = drag_offset.clone();
-
-        Callback::from(move |event: TouchEvent| {
-            if let (Some(start_y), true) = (*touch_start_y, *is_dragging) {
-                if let Some(touch) = event.touches().get(0) {
-                    let current_y = touch.client_y();
-                    let delta_y = start_y - current_y; // Positive = drag up, Negative = drag down
-
-                    // Responsive drag - follow finger movement with no limits for better feel
-                    // Visual feedback follows finger direction (up drag = negative translateY)
-                    let visual_offset = delta_y / 2; // No min/max limits for smoother experience
-                    drag_offset.set(visual_offset);
-
-                    event.prevent_default(); // Prevent scrolling while dragging
-                }
-            }
-        })
-    };
-
-    let on_touch_end = {
-        let touch_start_y = touch_start_y.clone();
-        let is_dragging = is_dragging.clone();
-        let drag_offset = drag_offset.clone();
+    // Drag the bar up to open the player, or the open player down to close it.
+    let sheet_drag = {
         let audio_dispatch = _audio_dispatch.clone();
-        let container_ref = container_ref.clone();
-        let audio_state = audio_state.clone();
-
-        Callback::from(move |event: TouchEvent| {
-            if let (Some(start_y), true) = (*touch_start_y, *is_dragging) {
-                if let Some(touch) = event.changed_touches().get(0) {
-                    let end_y = touch.client_y();
-                    let delta_y = start_y - end_y; // Positive = swipe up, Negative = swipe down
-                    let threshold = 20; // Minimum pixels to trigger action
-
-                    let is_expanded = audio_state.is_expanded;
-
-                    if delta_y.abs() > threshold {
-                        if delta_y > 0 && !is_expanded {
-                            // Swipe up and player is collapsed -> expand
-                            audio_dispatch.reduce_mut(UIState::toggle_expanded);
-                            if let Some(container) = container_ref.cast::<HtmlElement>() {
-                                container.scroll_into_view();
-                            }
-                        } else if delta_y < 0 && is_expanded {
-                            // Swipe down and player is expanded -> collapse
-                            audio_dispatch.reduce_mut(UIState::toggle_expanded);
-                        }
-                    }
-                }
-            }
-
-            // Reset touch state
-            touch_start_y.set(None);
-            is_dragging.set(false);
-            drag_offset.set(0);
-        })
+        crate::components::player_ui::use_sheet_drag(
+            container_ref.clone(),
+            Callback::from(move |expanded: bool| {
+                audio_dispatch.reduce_mut(|s| s.is_expanded = expanded);
+            }),
+        )
     };
 
     let src_clone = props.src.clone();
@@ -570,7 +346,12 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                     let api_key = api_key.clone(); // Clone to make it owned
                     let server_name = server_name.clone(); // Clone to make it owned
 
-                    // Fetch auto-skip segments (silence trim #727) for this episode.
+                    // Fetch auto-skip segments (silence trim #727, ads #790) for this episode,
+                    // dropping the previous episode's first so its ranges never skip this one.
+                    dispatch.reduce_mut(|state| {
+                        state.skip_segments = None;
+                        state.ad_audio = None;
+                    });
                     if episode_id != 0 && !is_youtube_vid {
                         let seg_dispatch = dispatch.clone();
                         let seg_api_key = api_key.clone();
@@ -584,9 +365,10 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                             )
                             .await
                             {
-                                Ok(segments) => {
+                                Ok(info) => {
                                     seg_dispatch.reduce_mut(|state| {
-                                        state.skip_segments = Some(segments);
+                                        state.skip_segments = Some(info.segments);
+                                        state.ad_audio = info.ad_audio;
                                     });
                                 }
                                 Err(e) => {
@@ -594,6 +376,26 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                         &format!("Error fetching skip segments: {}", e).into(),
                                     );
                                 }
+                            }
+                        });
+                    }
+
+                    // People on their own request: a quick database read, while the 2.0 data
+                    // below can wait on a remote chapters file. Cleared first so the previous
+                    // episode's people never show against this one.
+                    let people_dispatch = dispatch.clone();
+                    people_dispatch.reduce_mut(|state| state.episode_people = None);
+                    if episode_id != 0 && !is_youtube_vid {
+                        let people_api_key = api_key.clone().unwrap_or_default();
+                        let people_server_name = server_name.clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            match call_get_episode_people(&people_server_name, &people_api_key, episode_id).await {
+                                Ok(people) => people_dispatch.reduce_mut(|state| {
+                                    state.episode_people = Some(people);
+                                }),
+                                Err(e) => web_sys::console::log_1(
+                                    &format!("Error fetching episode people: {}", e).into(),
+                                ),
                             }
                         });
                     }
@@ -615,11 +417,9 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                 Ok(response) => {
                                     let chapters = response.chapters.clone(); // Clone chapters to avoid move issue
                                     let transcripts = response.transcripts.clone(); // Clone transcripts to avoid move issue
-                                    let people = response.people.clone(); // Clone people to avoid move issue
                                     dispatch.reduce_mut(|state| {
                                         state.episode_chapters = Some(chapters);
                                         state.episode_transcript = Some(transcripts);
-                                        state.episode_people = Some(people);
                                     });
                                 }
                                 Err(e) => {
@@ -636,95 +436,58 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
         },
     );
 
-    // Add keyboard controls
-    {
-        let audio_dispatch_effect = _audio_dispatch.clone();
-        let audio_state_effect = audio_state.clone();
-
-        use_effect_with((), move |_| {
-            let keydown_handler = {
-                let audio_info = audio_dispatch_effect.clone();
-                let state = audio_state_effect.clone();
-
-                Closure::wrap(Box::new(move |event: KeyboardEvent| {
-                    // Check if the event target is not an input or textarea
-                    let target = event
-                        .target()
-                        .unwrap()
-                        .dyn_into::<web_sys::HtmlElement>()
-                        .unwrap();
-
-                    if !(target.tag_name().eq_ignore_ascii_case("input")
-                        || target.tag_name().eq_ignore_ascii_case("textarea"))
-                    {
-                        match event.key().as_str() {
-                            " " => {
-                                event.prevent_default();
-                                // Directly control media element for instant response
-                                let currently_playing = state.audio_playing.unwrap_or(false);
-                                if let Some(media) = &state.media_element {
-                                    if currently_playing {
-                                        let _ = media.pause();
-                                    } else {
-                                        let _ = media.play();
-                                    }
-                                } else if let Some(audio) = &state.audio_element {
-                                    if currently_playing {
-                                        let _ = audio.pause();
-                                    } else {
-                                        let _ = audio.play();
-                                    }
-                                }
-                            }
-                            "ArrowRight" => {
-                                event.prevent_default();
-                                // Support both new media_element and legacy audio_element
-                                if let Some(media_element) = state.media_element.as_ref() {
-                                    let new_time = media_element.current_time() + 15.0;
-                                    media_element.set_current_time(new_time);
-                                    audio_info
-                                        .reduce_mut(|state| state.update_current_time(new_time));
-                                } else if let Some(audio_element) = state.audio_element.as_ref() {
-                                    let new_time = audio_element.current_time() + 15.0;
-                                    audio_element.set_current_time(new_time);
-                                    audio_info
-                                        .reduce_mut(|state| state.update_current_time(new_time));
-                                }
-                            }
-                            "ArrowLeft" => {
-                                event.prevent_default();
-                                // Support both new media_element and legacy audio_element
-                                if let Some(media_element) = state.media_element.as_ref() {
-                                    let new_time = (media_element.current_time() - 15.0).max(0.0);
-                                    media_element.set_current_time(new_time);
-                                    audio_info
-                                        .reduce_mut(|state| state.update_current_time(new_time));
-                                } else if let Some(audio_element) = state.audio_element.as_ref() {
-                                    let new_time = (audio_element.current_time() - 15.0).max(0.0);
-                                    audio_element.set_current_time(new_time);
-                                    audio_info
-                                        .reduce_mut(|state| state.update_current_time(new_time));
-                                }
-                            }
-                            _ => {}
+    // Keyboard: space plays/pauses, arrows skip 15s, Escape closes the full
+    // player. Reads live state on every press and leaves typing alone.
+    use_effect_with((), move |_| {
+        let listener = window().map(|w| {
+            gloo::events::EventListener::new_with_options(
+                &w,
+                "keydown",
+                gloo::events::EventListenerOptions::enable_prevent_default(),
+                move |event| {
+                    let Some(event) = event.dyn_ref::<KeyboardEvent>() else { return };
+                    if event.ctrl_key() || event.meta_key() || event.alt_key() || event.default_prevented() {
+                        return;
+                    }
+                    if let Some(target) = event.target().and_then(|t| t.dyn_into::<HtmlElement>().ok()) {
+                        let tag = target.tag_name();
+                        if tag.eq_ignore_ascii_case("input")
+                            || tag.eq_ignore_ascii_case("textarea")
+                            || tag.eq_ignore_ascii_case("select")
+                            || target.is_content_editable()
+                        {
+                            return;
                         }
                     }
-                }) as Box<dyn FnMut(_)>)
-            };
-
-            window()
-                .unwrap()
-                .add_event_listener_with_callback(
-                    "keydown",
-                    keydown_handler.as_ref().unchecked_ref(),
-                )
-                .unwrap();
-
-            move || {
-                keydown_handler.forget();
-            }
+                    use crate::components::player_ui::{seek_by, toggle_play};
+                    match event.key().as_str() {
+                        // Handled here (and default prevented) so a focused
+                        // player button doesn't also get "clicked" by space.
+                        " " => {
+                            event.prevent_default();
+                            toggle_play();
+                        }
+                        "ArrowRight" if !event.shift_key() => {
+                            event.prevent_default();
+                            seek_by(15.0);
+                        }
+                        "ArrowLeft" if !event.shift_key() => {
+                            event.prevent_default();
+                            seek_by(-15.0);
+                        }
+                        "Escape" => {
+                            let dispatch = Dispatch::<UIState>::global();
+                            if dispatch.get().is_expanded {
+                                dispatch.reduce_mut(|s| s.is_expanded = false);
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            )
         });
-    }
+        move || drop(listener)
+    });
 
     // Report this device's now-playing state to the server every few seconds for
     // cross-device awareness + remote control. Best-effort; reads the live global
@@ -773,11 +536,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
     use_effect_with((offline_status.clone(), episode_id.clone()), {
         let audio_dispatch = _audio_dispatch.clone();
         let progress = progress.clone(); // Clone for the interval closure
-        let closure_api_key = api_key.clone();
-        let closure_server_name = server_name.clone();
-        let closure_user_id = user_id.clone();
-        let closure_episode_id = episode_id.clone();
-        let offline_status = offline_status.clone();
         let current_time_local = current_time_local.clone();
         let current_time_formatted_local = current_time_formatted_local.clone();
         move |_| {
@@ -815,12 +573,26 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                     // snapshot: this handler is created at episode load, but skip segments are
                     // fetched asynchronously afterward (and ad reviews can change them), so the
                     // snapshot would be stale and nothing would ever skip.
+                    // Ads also wait for the length to be known and must fit the copy playing:
+                    // dynamically inserted ads sit elsewhere in another copy of the episode.
                     let live_state = audio_dispatch.get();
+                    let playing_server_copy = live_state
+                        .media_element
+                        .as_ref()
+                        .map(|m| m.as_media_element().current_src())
+                        .or_else(|| live_state.audio_element.as_ref().map(|a| a.current_src()))
+                        .is_some_and(|src| src.contains("/api/data/stream/"));
+                    let ads_fit = duration.is_finite()
+                        && duration > 0.0
+                        && live_state
+                            .ad_audio
+                            .as_ref()
+                            .map_or(true, |a| a.fits(duration, playing_server_copy));
                     if let Some(segments) = &live_state.skip_segments {
                         if let Some(seg) = segments.iter().find(|s| {
                             let applies = match s.kind.as_str() {
                                 "silence" => true,
-                                "ad" => matches!(s.status.as_deref(), Some("active") | Some("confirmed")),
+                                "ad" => ads_fit && matches!(s.status.as_deref(), Some("active") | Some("confirmed")),
                                 _ => false,
                             };
                             applies
@@ -832,6 +604,12 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                             } else if let Some(audio_element) = live_state.audio_element.as_ref() {
                                 audio_element.set_current_time(seg.end_time);
                             }
+                            let kind = if seg.kind == "ad" {
+                                crate::components::progress::Skipped::Ad
+                            } else {
+                                crate::components::progress::Skipped::Silence
+                            };
+                            crate::components::progress::skipped(kind, seg.end_time - time_in_seconds);
                         }
                     }
 
@@ -852,11 +630,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                     // Episode completion check only happens when we have valid duration
                     if !duration.is_nan() && duration > 0.0 {
                         let end_pos_sec = end_pos.clone();
-                        let complete_api_key = closure_api_key.clone();
-                        let complete_server_name = closure_server_name.clone();
-                        let complete_user_id = closure_user_id.clone();
-                        let complete_episode_id = closure_episode_id.clone();
-                        let offline_status_loop = offline_status.unwrap_or(false);
                         if time_in_seconds >= (duration - end_pos_sec.unwrap()) {
                             web_sys::console::log_1(&"Episode completed".into());
                             // Pause and trigger ended event on the appropriate media element
@@ -869,46 +642,8 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                 let event = web_sys::Event::new("ended").unwrap();
                                 audio_element.dispatch_event(&event).unwrap();
                             }
-                            // Call the endpoint to mark episode as completed
-                            if offline_status_loop {
-                                // If offline, store the episode in the local database
-                            } else {
-                                // If online, call the endpoint
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    if let (
-                                        Some(complete_api_key),
-                                        Some(complete_server_name),
-                                        Some(complete_user_id),
-                                        Some(complete_episode_id),
-                                    ) = (
-                                        complete_api_key.as_ref(),
-                                        complete_server_name.as_ref(),
-                                        complete_user_id.as_ref(),
-                                        complete_episode_id.as_ref(),
-                                    ) {
-                                        let request = MarkEpisodeCompletedRequest {
-                                            episode_id: *complete_episode_id, // Dereference the option
-                                            user_id: *complete_user_id, // Dereference the option
-                                            is_youtube: is_youtube_vid,
-                                        };
-
-                                        match call_mark_episode_completed(
-                                            &complete_server_name,
-                                            &complete_api_key,
-                                            &request,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {}
-                                            Err(e) => {
-                                                web_sys::console::log_1(
-                                                    &format!("Error: {}", e).into(),
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-                            }
+                            // Finished: recorded with the position, sent when there's a connection.
+                            crate::components::progress::finished();
 
                             // Stop the interval
                             if let Some(handle) = interval_handle.take() {
@@ -917,122 +652,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                             }
                         }
                     }
-            });
-
-            interval_handle_clone.set(Some(interval));
-            let interval_handle = interval_handle_clone;
-            // Return a cleanup function that will be run when the component unmounts or the dependencies of the effect change
-            move || {
-                if let Some(handle) = interval_handle.take() {
-                    handle.cancel();
-                }
-            }
-        }
-    });
-
-    // Effect for recording the listen duration
-    let audio_state_clone = audio_state.clone();
-    use_effect_with((offline_status.clone(), episode_id.clone()), {
-        let server_name = server_name.clone(); // Assuming this is defined elsewhere in your component
-        let api_key = api_key.clone(); // Assuming this is defined elsewhere in your component
-        let user_id = user_id.clone(); // Assuming this is defined elsewhere in your component
-        let offline_status = offline_status.clone();
-        let episode_id = episode_id.clone();
-
-        move |_| {
-            // Create an interval task
-            let interval_handle = Rc::new(Cell::new(None));
-            let interval_handle_clone = interval_handle.clone();
-
-            let interval = gloo_timers::callback::Interval::new(30_000, move || {
-                let state_clone = audio_state_clone.clone(); // Access the latest state
-                let offline_status_loop = offline_status.unwrap_or(false);
-                let episode_id_loop = episode_id.clone();
-                let api_key = api_key.clone();
-                let server_name = server_name.clone();
-
-                if offline_status_loop {
-                } else {
-                    if state_clone.audio_playing.unwrap_or_default() {
-                        // Get current time from media or audio element
-                        let listen_duration = if let Some(media_element) = state_clone.media_element.as_ref() {
-                            media_element.current_time()
-                        } else if let Some(audio_element) = state_clone.audio_element.as_ref() {
-                            audio_element.current_time()
-                        } else {
-                            return; // No media element available
-                        };
-                            let request_data = RecordListenDurationRequest {
-                                episode_id: episode_id_loop.unwrap().clone(),
-                                user_id: user_id.unwrap().clone(),
-                                listen_duration,
-                                is_youtube: Some(is_youtube_vid),
-                            };
-
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match call_record_listen_duration(
-                                    &server_name.clone().unwrap(),
-                                    &api_key.clone().unwrap().unwrap(),
-                                    request_data,
-                                )
-                                .await
-                                {
-                                    Ok(_response) => {}
-                                    Err(_e) => {}
-                                }
-                            });
-                    }
-                }
-            });
-
-            interval_handle_clone.set(Some(interval));
-
-            // Cleanup function to cancel the interval task when dependencies change
-            move || {
-                if let Some(interval) = interval_handle.take() {
-                    interval.cancel();
-                }
-            }
-        }
-    });
-
-    // Effect for incrementing user listen time
-    let state_increment_clone = audio_state.clone();
-    use_effect_with((offline_status.clone(), episode_id.clone()), {
-        let server_name = server_name.clone(); // Make sure `server_name` is cloned from the parent scope
-        let api_key = api_key.clone(); // Make sure `api_key` is cloned from the parent scope
-        let user_id = user_id.clone(); // Make sure `user_id` is cloned from the parent scope
-        let offline_status = offline_status.clone();
-
-        move |_| {
-            let interval_handle: Rc<Cell<Option<Interval>>> = Rc::new(Cell::new(None));
-            let interval_handle_clone = interval_handle.clone();
-
-            let interval = Interval::new(60000, move || {
-                let offline_status_loop = offline_status.unwrap_or(false);
-                // Check if audio is playing before making the API call
-                if offline_status_loop {
-                } else {
-                    if state_increment_clone.audio_playing.unwrap_or_default() {
-                        let server_name = server_name.clone();
-                        let api_key = api_key.clone();
-                        let user_id = user_id.clone();
-
-                        // Spawn a new async task for the API call
-                        wasm_bindgen_futures::spawn_local(async move {
-                            match call_increment_listen_time(
-                                &server_name.unwrap(),
-                                &api_key.unwrap().unwrap(),
-                                user_id.unwrap(),
-                            )
-                            .await
-                            {
-                                Ok(_response) => {}
-                                Err(_e) => {}
-                            }
-                        });
-                    }
-                }
             });
 
             interval_handle_clone.set(Some(interval));
@@ -1223,11 +842,18 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                 return;
                             }
 
+                            // Signed out (desktop offline listening): no queue to continue with.
+                            let (Some(queue_server), Some(queue_key), Some(queue_user)) =
+                                (server_name.clone(), api_key.clone(), user_id)
+                            else {
+                                processing_flag_for_reset.set(false);
+                                return;
+                            };
                             web_sys::console::log_1(&"Fetching queued episodes...".into());
                             let queued_episodes_result = call_get_queued_episodes(
-                                &server_name.clone().unwrap(),
-                                &api_key.clone().unwrap(),
-                                &user_id.clone().unwrap(),
+                                &queue_server,
+                                &queue_key,
+                                &queue_user,
                             )
                             .await;
                             match queued_episodes_result {
@@ -1342,41 +968,6 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
         })
     };
 
-    let update_time = {
-        let audio_dispatch = _audio_dispatch.clone();
-        Callback::from(move |e: InputEvent| {
-            // Get the value from the target of the InputEvent
-            if let Some(input) = e.target_dyn_into::<HtmlInputElement>() {
-                if let Ok(value) = input.value().parse::<f64>() {
-                    // Update the state using dispatch
-                    audio_dispatch.reduce_mut(move |state| {
-                        // Support both media_element and legacy audio_element
-                        if let Some(media_element) = state.media_element.as_ref() {
-                            media_element.set_current_time(value);
-                            state.current_time_seconds = value;
-
-                            // Update formatted time
-                            let hours = (value / 3600.0).floor() as i32;
-                            let minutes = ((value % 3600.0) / 60.0).floor() as i32;
-                            let seconds = (value % 60.0).floor() as i32;
-                            state.current_time_formatted =
-                                format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
-                        } else if let Some(audio_element) = state.audio_element.as_ref() {
-                            audio_element.set_current_time(value);
-                            state.current_time_seconds = value;
-
-                            // Update formatted time
-                            let hours = (value / 3600.0).floor() as i32;
-                            let minutes = ((value % 3600.0) / 60.0).floor() as i32;
-                            let seconds = (value % 60.0).floor() as i32;
-                            state.current_time_formatted =
-                                format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
-                        }
-                    });
-                }
-            }
-        })
-    };
     let speed_dispatch = _audio_dispatch.clone();
 
     // Adjust the playback speed based on a slider value
@@ -1412,42 +1003,8 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
         })
     };
 
-    // Skip forward
-    let skip_state = audio_state.clone();
-    let skip_forward = {
-        // let dispatch = _dispatch.clone();
-        let audio_dispatch = _audio_dispatch.clone();
-        Callback::from(move |_| {
-            // Support both media_element and legacy audio_element
-            if let Some(media_element) = skip_state.media_element.as_ref() {
-                let new_time = media_element.current_time() + 15.0;
-                media_element.set_current_time(new_time);
-                audio_dispatch.reduce_mut(|state| state.update_current_time(new_time));
-            } else if let Some(audio_element) = skip_state.audio_element.as_ref() {
-                let new_time = audio_element.current_time() + 15.0;
-                audio_element.set_current_time(new_time);
-                audio_dispatch.reduce_mut(|state| state.update_current_time(new_time));
-            }
-        })
-    };
-
-    let backward_state = audio_state.clone();
-    let skip_backward = {
-        // let dispatch = _dispatch.clone();
-        let audio_dispatch = _audio_dispatch.clone();
-        Callback::from(move |_| {
-            // Support both media_element and legacy audio_element
-            if let Some(media_element) = backward_state.media_element.as_ref() {
-                let new_time = media_element.current_time() - 15.0;
-                media_element.set_current_time(new_time);
-                audio_dispatch.reduce_mut(|state| state.update_current_time(new_time));
-            } else if let Some(audio_element) = backward_state.audio_element.as_ref() {
-                let new_time = audio_element.current_time() - 15.0;
-                audio_element.set_current_time(new_time);
-                audio_dispatch.reduce_mut(|state| state.update_current_time(new_time));
-            }
-        })
-    };
+    let skip_forward = Callback::from(|_: MouseEvent| crate::components::player_ui::seek_by(15.0));
+    let skip_backward = Callback::from(|_: MouseEvent| crate::components::player_ui::seek_by(-15.0));
 
     let skip_episode = {
         let audio_dispatch = _audio_dispatch.clone();
@@ -1462,6 +1019,10 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
             let api_key = api_key.clone();
             let audio_dispatch = audio_dispatch.clone();
             let audio_state = audio_state.clone();
+            // Signed out (desktop offline listening): there's no queue to skip through.
+            if server_name.is_none() || api_key.is_none() || user_id.is_none() {
+                return;
+            }
             wasm_bindgen_futures::spawn_local(async move {
                 let episodes_result = call_get_queued_episodes(
                     &server_name.clone().unwrap(),
@@ -1559,31 +1120,14 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
             page_state.set(PageState::Shown);
         })
     };
-    let stop_propagation = Callback::from(|e: MouseEvent| {
-        e.stop_propagation();
-    });
     let audio_dispatch = _audio_dispatch.clone();
     let chapter_select_modal = html! {
-        <div id="chapter-select-modal" tabindex="-1" aria-hidden="true"
-            class="chapter-select-modal fixed top-0 right-0 left-0 flex justify-center items-center w-full h-[calc(100%-1rem)] max-h-full bg-black bg-opacity-25"
-            onclick={on_close_modal.clone()}>  // Add this onclick handler
-            <div class="modal-container relative p-4 w-full max-w-md max-h-full rounded-lg shadow"
-                onclick={stop_propagation.clone()}>  // Add this to prevent clicks inside the modal from closing it
-                <div class="modal-container relative rounded-lg shadow">
-                    // Header remains the same
-                    <div class="flex items-center justify-between p-4 md:p-5 border-b rounded-t">
-                        <h3 class="text-xl font-semibold">{&i18n_chapters}</h3>
-                        <button onclick={on_close_modal.clone()}
-                            class="end-2.5 text-gray-400 bg-transparent hover:bg-gray-200 hover:text-gray-900 rounded-lg text-sm w-8 h-8 ms-auto inline-flex justify-center items-center">
-                            <svg class="w-3 h-3" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 14 14">
-                                <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m1 1 6 6m0 0 6 6M7 7l6-6M7 7l-6 6"/>
-                            </svg>
-                            <span class="sr-only">{&i18n_close_modal}</span>
-                        </button>
-                    </div>
-
-                    // Updated chapters list
-                    <div class="p-4 md:p-5 max-h-[70vh] overflow-y-auto">
+        <Modal
+            title={i18n_chapters.clone()}
+            icon={Some(AttrValue::Static("ph-list-numbers"))}
+            on_close={on_close_modal.reform(|_: ()| MouseEvent::new("click").unwrap())}
+        >
+            <div class="pm-chapters">
                         { if let Some(chapters) = &audio_state.episode_chapters {
                             if let Some(audio_props) = &audio_state.currently_playing {
                                 chapters.iter().enumerate().map(|(index, chapter)| {
@@ -1669,15 +1213,13 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                     }
                                 }).collect::<Html>()
                             } else {
-                                html! { <div class="text-center p-4">{&i18n_no_audio_playing}</div> }
+                                html! { <div class="pm-list-empty">{&i18n_no_audio_playing}</div> }
                             }
                         } else {
-                            html! { <div class="text-center p-4">{&i18n_no_chapters_available}</div> }
+                            html! { <div class="pm-list-empty">{&i18n_no_chapters_available}</div> }
                         }}
-                    </div>
-                </div>
             </div>
-        </div>
+        </Modal>
     };
 
     let audio_state = _audio_dispatch.get();
@@ -1686,13 +1228,90 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
 
     // web_sys::console::log_1(&format!("duration format: {}", &state.sr).into());
     if let Some(audio_props) = audio_state.currently_playing.as_ref() {
-        let duration_hours = (audio_props.duration_sec / 3600.0).floor() as i32;
-        let duration_minutes = ((audio_props.duration_sec % 3600.0) / 60.0).floor() as i32;
-        let duration_seconds = (audio_props.duration_sec % 60.0).floor() as i32;
-        let formatted_duration = format!(
-            "{:02}:{:02}:{:02}",
-            duration_hours, duration_minutes, duration_seconds
+        let playing = audio_state.audio_playing.unwrap_or(false);
+        let chapters: Rc<Vec<(f64, String)>> = Rc::new(
+            audio_state
+                .episode_chapters
+                .as_ref()
+                .map(|cs| {
+                    cs.iter()
+                        .filter_map(|c| c.startTime.map(|t| (t as f64, c.title.clone())))
+                        .collect()
+                })
+                .unwrap_or_default(),
         );
+        let podcast_name = audio_props.episode.podcastname.trim().to_string();
+        // Podcast name in the full player opens the podcast's page.
+        let can_open_podcast = audio_props.episode.podcastid != 0 || !audio_props.episode.feedurl.is_empty();
+        let open_podcast = {
+            let audio_dispatch = _audio_dispatch.clone();
+            let (server_name, api_key, user_id) = (server_name.clone(), api_key.clone(), user_id);
+            let episode = audio_props.episode.clone();
+            let history = history.clone();
+            Callback::from(move |e: MouseEvent| {
+                e.stop_propagation();
+                let (Some(server), Some(Some(key)), Some(uid)) = (server_name.clone(), api_key.clone(), user_id) else { return };
+                audio_dispatch.reduce_mut(|s| s.is_expanded = false);
+                let episode = episode.clone();
+                let history = history.clone();
+                let api_key = api_key.clone();
+                spawn_local(async move {
+                    let details = if episode.podcastid != 0 {
+                        crate::requests::pod_req::call_get_podcast_details(&server, &key, uid, episode.podcastid).await.ok()
+                    } else {
+                        let added = crate::requests::pod_req::call_check_podcast(&server, &key, uid, &episode.podcastname, &episode.feedurl)
+                            .await
+                            .map(|r| r.exists)
+                            .unwrap_or(false);
+                        crate::requests::search_pods::call_get_podcast_details_dynamic(
+                            &server, &key, uid, &episode.podcastname, &episode.feedurl, 0, added, Some(false),
+                        )
+                        .await
+                        .ok()
+                        .map(|r| r.details.into_podcast_details())
+                    };
+                    if let Some(d) = details {
+                        crate::components::click_events::create_on_title_click(
+                            server,
+                            api_key,
+                            &history,
+                            d.podcastid,
+                            d.podcastindexid,
+                            d.podcastname,
+                            d.feedurl,
+                            d.description,
+                            d.author,
+                            d.artworkurl,
+                            d.explicit,
+                            d.episodecount,
+                            Some(d.categories.values().cloned().collect::<Vec<_>>().join(", ")),
+                            d.websiteurl,
+                            uid,
+                            d.is_youtube,
+                        )
+                        .emit(e);
+                    }
+                });
+            })
+        };
+        let play_icon = |playing: bool| {
+            if playing {
+                html! {
+                    <svg key="pause" class="pp-play-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="6" y="4.5" width="4.2" height="15" rx="1.4" />
+                        <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4" />
+                    </svg>
+                }
+            } else {
+                html! {
+                    <svg key="play" class="pp-play-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M8 5.6v12.8c0 .9 1 1.5 1.8 1l10-6.4a1.2 1.2 0 0 0 0-2l-10-6.4C9 4.1 8 4.7 8 5.6z" />
+                    </svg>
+                }
+            }
+        };
+        let play_label = AttrValue::from(i18n.t(if playing { "episode.pause" } else { "episode.play" }).to_string());
+        let drag = sheet_drag.clone();
         let on_shownotes_click = {
             let show_modal = show_modal.clone();
 
@@ -1710,14 +1329,12 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
             "bottom-0",
             "z-50",
             "w-full",
-            if audio_state.is_expanded {
-                "expanded"
-            } else {
-                ""
-            }
+            audio_state.is_expanded.then_some("expanded"),
+            playing.then_some("is-playing"),
         );
         let update_volume_closure = update_playback_volume.clone();
         let update_playback_closure = update_playback_speed.clone();
+        let is_video = audio_props.is_video;
         html! {
             <>
             {
@@ -1726,12 +1343,7 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                 _ => html! {},
                 }
             }
-            <div class={audio_bar_class} ref={container_ref.clone()}
-                 style={if *is_dragging {
-                     format!("transform: translateY({}px); transition: none;", -*drag_offset)
-                 } else {
-                     String::new()
-                 }}>
+            <div class={audio_bar_class} ref={container_ref.clone()}>
                 // Blurred backdrop + overlay (only visible when expanded)
                 <div class="player-fs-backdrop"
                     style={format!("background-image: url('{}');", audio_props.artwork_url)}
@@ -1740,75 +1352,110 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
 
                 // Fullscreen layout
                 <div class="player-fs">
-                    <div class="player-fs-topbar">
-                        <button onclick={title_click.clone()} class="player-btn" title="Collapse">
+                    <div class="player-fs-topbar pp-drag-zone"
+                        onpointerdown={drag.onpointerdown.clone()}
+                        onpointermove={drag.onpointermove.clone()}
+                        onpointerup={drag.onpointerup.clone()}
+                        onpointercancel={drag.onpointercancel.clone()}>
+                        <span class="pp-grabber" aria-hidden="true" />
+                        <button onclick={title_click.clone()} class="player-btn" title="Close player">
                             <i class="ph ph-caret-down" style="font-size:24px;"></i>
                         </button>
                         <span class="player-fs-eyebrow">{ &i18n_now_playing }</span>
-                        <button onclick={Callback::from({
-                            let audio_dispatch = _audio_dispatch.clone();
-                            move |_: MouseEvent| {
-                                audio_dispatch.reduce_mut(|s| s.queue_panel_open = !s.queue_panel_open);
-                            }
-                        })} class="player-btn" title="Queue">
-                            <i class="ph ph-queue" style="font-size:22px;"></i>
-                        </button>
+                        <div class="player-fs-topbar-right">
+                            // Opens the devices drawer ("Send here" lives on each row).
+                            <button onclick={Callback::from(|_: MouseEvent| {
+                                Dispatch::<crate::requests::now_playing::NowPlayingState>::global()
+                                    .reduce_mut(|s| s.panel_open = true);
+                            })} class="player-btn" title={ i18n.t("remote_devices.devices").to_string() }>
+                                <i class="ph ph-broadcast" style="font-size:22px;"></i>
+                            </button>
+                            <button onclick={Callback::from({
+                                let audio_dispatch = _audio_dispatch.clone();
+                                move |_: MouseEvent| {
+                                    audio_dispatch.reduce_mut(|s| s.queue_panel_open = !s.queue_panel_open);
+                                }
+                            })} class="player-btn" title="Queue">
+                                <i class="ph ph-queue" style="font-size:22px;"></i>
+                            </button>
+                        </div>
                     </div>
 
                     <div class="player-fs-main">
-                        // Album art — inline, not fixed-position
-                        <div class="player-fs-cover-slot">
                         {
-                            if audio_props.is_video {
+                            if is_video {
                                 html! {
-                                    <div ref={video_container_ref.clone()} id="video-player-mount"
-                                        style="width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center;" />
+                                    <div class="player-fs-cover-slot player-fs-cover-slot--video">
+                                        <div ref={video_container_ref.clone()} id="video-player-mount"
+                                            style="width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center;" />
+                                    </div>
                                 }
                             } else {
+                                // The artwork is a drag handle too; it eases back a touch while paused.
                                 html! {
-                                    <img
-                                        src={(*current_chapter_image).clone()}
-                                        alt="Album art"
-                                        class="player-fs-art"
-                                    />
+                                    <div class={classes!("player-fs-cover-slot", "pp-drag-zone", (!playing).then_some("is-paused"))}
+                                        onpointerdown={drag.onpointerdown.clone()}
+                                        onpointermove={drag.onpointermove.clone()}
+                                        onpointerup={drag.onpointerup.clone()}
+                                        onpointercancel={drag.onpointercancel.clone()}>
+                                        <img
+                                            src={(*current_chapter_image).clone()}
+                                            alt="Album art"
+                                            class="player-fs-art"
+                                            draggable="false"
+                                        />
+                                    </div>
                                 }
                             }
                         }
-                        </div>
 
                         <div class="player-fs-meta">
+                            if !podcast_name.is_empty() {
+                                if can_open_podcast {
+                                    <button type="button" class="player-fs-podcast pp-podcast-link" onclick={open_podcast}
+                                        title="Go to podcast">{ podcast_name.clone() }</button>
+                                } else {
+                                    <div class="player-fs-podcast">{ podcast_name.clone() }</div>
+                                }
+                            }
                             <div class="player-fs-title">{ &audio_props.title }</div>
+                            { match &audio_state.episode_people {
+                                Some(people) if !people.is_empty() => {
+                                    let collapse = {
+                                        let dispatch = _audio_dispatch.clone();
+                                        Callback::from(move |_: ()| dispatch.reduce_mut(|state| state.is_expanded = false))
+                                    };
+                                    html! {
+                                        <PeopleStrip
+                                            people={Rc::new(people.clone())}
+                                            layout={PeopleLayout::Chips}
+                                            class={classes!("player-fs-people")}
+                                            on_open={collapse}
+                                        />
+                                    }
+                                }
+                                _ => html! {},
+                            } }
                         </div>
 
-                        // Scrub bar
-                        <div class="player-fs-scrub-area">
-                            <span class="player-time">{(*current_time_formatted_local).clone()}</span>
-                            <input type="range"
-                                class="player-range"
-                                min="0.0"
-                                max={audio_props.duration_sec.to_string()}
-                                value={(*current_time_local).to_string()}
-                                oninput={update_time.clone()} />
-                            <span class="player-time">{formatted_duration.clone()}</span>
-                        </div>
+                        <SeekBar duration={audio_props.duration_sec} chapters={chapters.clone()}
+                            stacked={true} class={classes!("player-fs-seek")} />
 
                         // Transport controls
                         <div class="player-fs-controls">
                             <div class="player-fs-side-btns player-fs-side-btns--left">
-                                <button onclick={skip_backward.clone()} class="player-fs-ctrl" title="Back 15s">
-                                    <i class="ph ph-rewind"></i>
+                                <button onclick={skip_backward.clone()} class="player-fs-ctrl pp-skip" title="Back 15 seconds">
+                                    <i class="ph ph-arrow-counter-clockwise"></i>
+                                    <span>{ "15" }</span>
                                 </button>
                             </div>
-                            <button onclick={toggle_playback.clone()} class="player-fs-ctrl player-fs-ctrl-big" title="Play / Pause">
-                                { if audio_state.audio_playing.unwrap_or(false) {
-                                    html! { <i class="ph ph-pause-circle"></i> }
-                                } else {
-                                    html! { <i class="ph ph-play-circle"></i> }
-                                }}
+                            <button onclick={toggle_playback.clone()} class="player-fs-ctrl player-fs-ctrl-big pp-play" title={play_label.clone()} aria-label={play_label.clone()}>
+                                { play_icon(playing) }
                             </button>
                             <div class="player-fs-side-btns">
-                                <button onclick={skip_forward.clone()} class="player-fs-ctrl" title="Forward 30s">
-                                    <i class="ph ph-fast-forward"></i>
+                                <button onclick={skip_forward.clone()} class="player-fs-ctrl pp-skip" title="Forward 15 seconds">
+                                    <i class="ph ph-arrow-clockwise"></i>
+                                    <span>{ "15" }</span>
                                 </button>
                                 <button onclick={skip_episode.clone()} class="player-fs-ctrl" title="Next episode">
                                     <i class="ph ph-skip-forward"></i>
@@ -1816,15 +1463,16 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                             </div>
                         </div>
 
-                        // Footer: speed, volume, shownotes
+                        // Footer: speed, volume, shownotes, chapters
                         <div class="player-fs-footer">
-                            <PlaybackControl
+                            <SpeedControl
                                 speed={audio_state.playback_speed}
-                                on_speed_change={update_playback_closure}
+                                on_change={update_playback_closure}
                             />
                             <VolumeControl
                                 volume={audio_state.audio_volume}
-                                on_volume_change={update_volume_closure}
+                                on_change={update_volume_closure.clone()}
+                                class={classes!("pp-hover-only")}
                             />
                             {
                                 if episode_in_db {
@@ -1836,16 +1484,14 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                                             <i class="ph ph-article"></i>
                                         </button>
                                         {
-                                            if let Some(chapters) = &audio_state.episode_chapters {
-                                                if !chapters.is_empty() {
-                                                    html! {
-                                                        <button onclick={Callback::from(move |_: MouseEvent| {
-                                                            on_chapter_select.emit(());
-                                                        })} class="player-btn" title="Chapters">
-                                                            <i class="ph ph-list-numbers"></i>
-                                                        </button>
-                                                    }
-                                                } else { html! {} }
+                                            if !chapters.is_empty() {
+                                                html! {
+                                                    <button onclick={Callback::from(move |_: MouseEvent| {
+                                                        on_chapter_select.emit(());
+                                                    })} class="player-btn" title="Chapters">
+                                                        <i class="ph ph-list-numbers"></i>
+                                                    </button>
+                                                }
                                             } else { html! {} }
                                         }
                                         </>
@@ -1855,67 +1501,60 @@ pub fn audio_player(props: &AudioPlayerProps) -> Html {
                         </div>
                     </div>
                 </div>
-                <div class="player-bar">
-                    <div class="mobile-progress-container">
-                        <div
-                            class="mobile-progress-bar"
-                            style={format!("width: {}%",
-                                (audio_state.current_time_seconds / audio_props.duration_sec * 100.0).clamp(0.0, 100.0)
-                            )}
-                        />
-                    </div>
-                    // Left: artwork circle + episode title
-                    <div class="player-left"
-                         onclick={title_click.clone()}
-                         ontouchstart={on_touch_start.clone()}
-                         ontouchmove={on_touch_move.clone()}
-                         ontouchend={on_touch_end.clone()}>
+                <div class="player-bar pp-drag-zone"
+                    onpointerdown={drag.onpointerdown.clone()}
+                    onpointermove={drag.onpointermove.clone()}
+                    onpointerup={drag.onpointerup.clone()}
+                    onpointercancel={drag.onpointercancel.clone()}>
+                    <ProgressLine />
+                    // Left: artwork + episode title
+                    <div class="player-left" onclick={title_click.clone()} title="Open player">
                         <div class="artwork-container">
                             <FallbackImage
                                 src={audio_props.artwork_url.clone()}
+                                fallback={crate::components::gen_components::DEFAULT_EPISODE_ART}
                                 alt={format!("Cover for audio")}
                                 class={Some(artwork_class.to_string())}
                             />
                         </div>
                         <div class="player-info">
                             <div class="player-title">{ &audio_props.title }</div>
+                            if !podcast_name.is_empty() {
+                                <div class="player-subtitle">{ podcast_name.clone() }</div>
+                            }
                         </div>
                     </div>
                     // Center: transport controls + scrub bar
                     <div class="player-center">
                         <div class="player-buttons">
-                            <button onclick={skip_backward.clone()} class="player-btn" title="Skip back 15s">
-                                <i class="ph ph-rewind"></i>
+                            <button onclick={skip_backward.clone()} class="player-btn pp-skip-sm" title="Back 15 seconds">
+                                <i class="ph ph-arrow-counter-clockwise"></i>
                             </button>
-                            <button onclick={toggle_playback.clone()} class="player-btn play" title="Play / Pause">
-                                { if audio_state.audio_playing.unwrap_or(false) {
-                                    html! { <i class="ph ph-pause"></i> }
-                                } else {
-                                    html! { <i class="ph ph-play"></i> }
-                                }}
+                            <button onclick={toggle_playback.clone()} class="player-btn pp-play pp-play--sm" title={play_label.clone()} aria-label={play_label.clone()}>
+                                { play_icon(playing) }
                             </button>
-                            <button onclick={skip_forward.clone()} class="player-btn" title="Skip forward 15s">
-                                <i class="ph ph-fast-forward"></i>
+                            <button onclick={skip_forward.clone()} class="player-btn pp-skip-sm" title="Forward 15 seconds">
+                                <i class="ph ph-arrow-clockwise"></i>
                             </button>
                             <button onclick={skip_episode.clone()} class="player-btn" title="Next episode">
                                 <i class="ph ph-skip-forward"></i>
                             </button>
                         </div>
-                        <div class="player-scrub">
-                            <span class="player-time">{(*current_time_formatted_local).clone()}</span>
-                            <input type="range"
-                                class="player-range"
-                                min="0.0"
-                                max={audio_props.duration_sec.to_string()}
-                                value={(*current_time_local).to_string()}
-                                oninput={update_time.clone()} />
-                            <span class="player-time">{formatted_duration.clone()}</span>
-                        </div>
+                        <SeekBar duration={audio_props.duration_sec} chapters={chapters.clone()}
+                            class={classes!("player-bar-seek")} />
                     </div>
-                    // Right: expand button
+                    // Right: volume (pointer devices), play on phones, expand
                     <div class="player-right">
-                        <button onclick={title_click.clone()} class="player-btn" title="Expand player">
-                            <i class="ph ph-arrows-out"></i>
+                        <VolumeControl
+                            volume={audio_state.audio_volume}
+                            on_change={update_volume_closure}
+                            class={classes!("pp-hover-only", "pp-bar-volume")}
+                        />
+                        <button onclick={toggle_playback.clone()} class="player-btn pp-play pp-play--sm pp-phone-only" title={play_label.clone()} aria-label={play_label.clone()}>
+                            { play_icon(playing) }
+                        </button>
+                        <button onclick={title_click.clone()} class="player-btn pp-expand" title="Open player">
+                            <i class="ph ph-caret-up"></i>
                         </button>
                     </div>
                 </div>
@@ -2030,18 +1669,9 @@ pub fn on_play_pause(
         ep_status
             .downloaded_episodes
             .is_server_download(episode.episodeid)
-            || {
-                #[cfg(not(feature = "server_build"))]
-                {
-                    ep_status
-                        .downloaded_episodes
-                        .is_local_download(episode.episodeid)
-                }
-                #[cfg(feature = "server_build")]
-                {
-                    false
-                }
-            }
+            || ep_status
+                .downloaded_episodes
+                .is_local_download(episode.episodeid)
     } else {
         false
     };
@@ -2079,7 +1709,40 @@ pub fn on_play_pause(
     })
 }
 
+/// Play `episode`. One straight from a feed is resolved to its server id first, so its
+/// progress is kept and it can be queued like any other; if that fails it plays untracked.
 pub fn on_play_click(
+    episode: Episode,
+    api_key: String,
+    user_id: i32,
+    server_name: String,
+    audio_dispatch: Dispatch<UIState>,
+    audio_state: Rc<UIState>,
+    is_local: bool,
+    skip_queue: bool,
+    playlist_id: Option<i32>,
+) -> Callback<MouseEvent> {
+    if !crate::requests::pod_req::is_resolvable_feed_episode(&episode) {
+        return play_episode(episode, api_key, user_id, server_name, audio_dispatch, audio_state, is_local, skip_queue, playlist_id);
+    }
+    Callback::from(move |e: MouseEvent| {
+        let (episode, api_key, server_name) = (episode.clone(), api_key.clone(), server_name.clone());
+        let (audio_dispatch, audio_state) = (audio_dispatch.clone(), audio_state.clone());
+        spawn_local(async move {
+            let episode = match crate::requests::pod_req::resolve_feed_episode(&server_name, &api_key, user_id, &episode).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    web_sys::console::log_1(&format!("Playing without keeping progress: {err}").into());
+                    episode
+                }
+            };
+            play_episode(episode, api_key, user_id, server_name, audio_dispatch, audio_state, is_local, skip_queue, playlist_id).emit(e);
+        });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_episode(
     mut episode: Episode,
     api_key: String,
     user_id: i32,
@@ -2093,24 +1756,10 @@ pub fn on_play_click(
     Callback::from(move |_e: MouseEvent| {
         // Local-first: on desktop, if this episode is downloaded to the device, play the
         // on-device file instead of streaming. (No-op on the hosted web/server build.)
-        #[cfg(not(feature = "server_build"))]
-        {
-            let status = Dispatch::<EpisodeStatusState>::global().get();
-            let downloads = &status.downloaded_episodes;
-            if downloads.is_local_download(episode.episodeid) {
-                if let Some(local_ep) = downloads
-                    .episodes()
-                    .find(|ep| ep.episodeid == episode.episodeid && ep.downloadedlocation.is_some())
-                {
-                    on_play_click_offline(
-                        local_ep.clone(),
-                        audio_dispatch.clone(),
-                        Dispatch::<AppState>::global(),
-                    )
-                    .emit(_e.clone());
-                    return;
-                }
-            }
+        if let Some(local_ep) = crate::desktop::local_copy(episode.episodeid) {
+            on_play_click_offline(local_ep, audio_dispatch.clone(), Dispatch::<AppState>::global())
+                .emit(_e.clone());
+            return;
         }
 
         let api_key = api_key.clone();
@@ -2119,7 +1768,6 @@ pub fn on_play_click(
         let audio_dispatch = audio_dispatch.clone();
         let playlist_id = playlist_id;
 
-        let episode_pos: f32 = 0.0;
         let check_server_name = server_name.clone();
         let check_api_key = api_key.clone();
         let check_user_id = user_id.clone();
@@ -2188,30 +1836,7 @@ pub fn on_play_click(
                 global_state.episode_in_db = Some(episode_exists);
             });
 
-            // Now proceed with adding the history entry if the episode exists
             if episode_exists {
-                let history_server_name = check_server_name.clone();
-                let history_api_key = check_api_key.clone();
-
-                let history_add = HistoryAddRequest {
-                    episode_id: episode.episodeid,
-                    episode_pos,
-                    user_id,
-                    is_youtube: episode.is_youtube,
-                };
-
-                let add_history_future =
-                    call_add_history(&history_server_name, history_api_key, &history_add);
-                match add_history_future.await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        web_sys::console::log_1(&JsValue::from_str(&format!(
-                            "Failed to add history: {:?}",
-                            e
-                        )));
-                    }
-                }
-
                 if !skip_queue {
                     // Check if podcast has auto-play-next enabled — if so, skip queue add
                     let mut should_queue = true;
@@ -2246,6 +1871,7 @@ pub fn on_play_click(
                             is_youtube: episode.is_youtube,
                             playing_episode_id: None,
                             playing_is_youtube: None,
+                            position: None,
                         };
 
                         let queue_api = Option::from(queue_api_key);
@@ -2433,7 +2059,18 @@ pub fn on_play_click(
                         .await
                         {
                             Ok((playback_speed, start_skip, end_skip, _playback_speed_customized)) => {
-                                let start_pos_sec = episode.listenduration.max(start_skip) as f64;
+                                // Where the user left off, on whichever device that was.
+                                let resume = crate::components::progress::resume_position(
+                                    &server_name_for_player,
+                                    &api_key_for_player,
+                                    user_id,
+                                    episode.episodeid,
+                                    episode.is_youtube,
+                                    episode.listenduration as f64,
+                                    final_duration_sec,
+                                )
+                                .await;
+                                let start_pos_sec = resume.max(start_skip as f64);
                                 let end_pos_sec = end_skip as f64;
 
                                 let dispatch_for_media = audio_dispatch_for_duration.clone();
@@ -2533,7 +2170,7 @@ pub fn on_play_click(
     })
 }
 
-#[cfg(not(feature = "server_build"))]
+#[allow(dead_code)]
 pub fn on_play_pause_offline(
     episode_info: Episode,
     audio_dispatch: Dispatch<UIState>,
@@ -2563,7 +2200,6 @@ pub fn on_play_pause_offline(
     })
 }
 
-#[cfg(not(feature = "server_build"))]
 pub fn on_play_click_offline(
     episode: Episode,
     audio_dispatch: Dispatch<UIState>,
@@ -2591,18 +2227,21 @@ pub fn on_play_click_offline(
         let episode_artwork_for_wasm = episode_info_for_closure.episodeartwork.clone();
         let episode_duration_for_wasm = episode_info_for_closure.episodeduration.clone();
         let episode_id_for_wasm = episode_info_for_closure.episodeid.clone();
-        let listen_duration_for_closure = episode_info_for_closure.listenduration;
+        // Progress made on this device that hasn't reached the server counts first.
+        let listen_duration_for_closure = crate::components::progress::local_resume(
+            episode_info_for_closure.episodeid,
+            episode.is_youtube,
+            episode_info_for_closure.listenduration as f64,
+            episode_info_for_closure.episodeduration as f64,
+        );
         let episode_is_youtube_for_wasm = episode.is_youtube.clone();
 
         let episode = episode.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match start_local_file_server(&file_path).await {
-                Ok(server_url) => {
-                    let file_name = Path::new(&file_path)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("");
-                    let src = format!("{}/{}", server_url, file_name);
+            // `downloadedlocation` is the file's address on the desktop app's media server.
+            {
+                {
+                    let src = file_path.clone();
 
                     // NEW: Analyze duration before playing
                     let src_for_analysis = src.clone();
@@ -2729,11 +2368,6 @@ pub fn on_play_click_offline(
                         }
                         audio_state.audio_playing = Some(true);
                     });
-                }
-                Err(e) => {
-                    web_sys::console::log_1(
-                        &format!("Error starting local file server: {:?}", e).into(),
-                    );
                 }
             }
         });

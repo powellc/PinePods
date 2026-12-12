@@ -6,15 +6,28 @@ use crate::requests::login_requests::{
 use crate::requests::setting_reqs::call_get_theme;
 use chrono_tz::{Tz, TZ_VARIANTS};
 use gloo::utils::window;
-use i18nrs::yew::use_translation;
+use crate::components::i18n::use_translation;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlSelectElement;
 use yew::prelude::*;
+use crate::components::modal::Modal;
 use yew_router::history::{BrowserHistory, History};
 use yewdux::prelude::*;
 
-#[derive(PartialEq, Clone)]
+/// Session-storage key for the OIDC `state` of a login started in this browser.
+pub const OIDC_STATE_KEY: &str = "pinepods_oidc_state";
+
+/// Whether this callback finishes a login this browser started. A link carrying someone else's
+/// API key has no matching state, so it can't sign this browser into their account.
+fn login_started_here(params: &web_sys::UrlSearchParams) -> bool {
+    let Some(storage) = window().session_storage().ok().flatten() else { return false };
+    let expected = storage.get_item(OIDC_STATE_KEY).ok().flatten();
+    let _ = storage.remove_item(OIDC_STATE_KEY);
+    expected.is_some() && params.get("state") == expected
+}
+
 #[allow(dead_code)]
+#[derive(PartialEq, Clone)]
 enum PageState {
     Loading,
     Error(String),
@@ -31,7 +44,7 @@ fn calculate_gravatar_hash(email: &String) -> String {
 
 #[allow(dead_code)]
 pub fn generate_gravatar_url(email: &Option<String>, size: usize) -> String {
-    let hash = calculate_gravatar_hash(&email.clone().unwrap());
+    let hash = calculate_gravatar_hash(&email.clone().unwrap_or_default());
     format!("https://gravatar.com/avatar/{}?s={}", hash, size)
 }
 
@@ -240,12 +253,14 @@ pub fn oauth_callback() -> Html {
                 let search = window.location().search().unwrap_or_default();
                 let params = web_sys::UrlSearchParams::new_with_str(&search).unwrap();
 
+                if params.get("api_key").is_some() && !login_started_here(&params) {
+                    page_state.set(PageState::Error(i18n_invalid_api_key.clone()));
+                    return;
+                }
+
                 if let Some(api_key) = params.get("api_key") {
                     let location = window.location();
                     let server_name = location.origin().expect("should have origin");
-                    web_sys::console::log_1(
-                        &format!("Starting verification process with API key: {}", api_key).into(),
-                    );
 
                     // Standard login flow...
                     match call_verify_key(&server_name, &api_key).await {
@@ -424,87 +439,48 @@ pub fn oauth_callback() -> Html {
             <ErrorDisplay message={msg} />
         },
         PageState::TimeZone => html! {
-            <div class="modal-overlay">
-                <div class="item_container-text modal-content">
-                    <div class="item_container-text modal-header">
-                        <i class="ph ph-clock text-xl"></i>
-                        <h3 class="text-lg">{&i18n.t("oauth_callback.time_zone_setup")}</h3>
+            <Modal
+                title={i18n.t("oauth_callback.time_zone_setup")}
+                subtitle={Some(AttrValue::from(i18n.t("oauth_callback.first_time_welcome")))}
+                icon={Some(AttrValue::Static("ph-hand-waving"))}
+                on_close={Callback::noop()}
+                dismissible=false
+                footer={html! {
+                    <button type="submit" form="oauth-setup-form" onclick={on_time_zone_submit} class="pm-btn pm-btn--primary">
+                        <i class="ph ph-check"></i>
+                        <span>{&i18n.t("oauth_callback.save_preferences")}</span>
+                    </button>
+                }}
+            >
+                <form id="oauth-setup-form" class="pm-body-form">
+                    <div class="pm-field">
+                        <label class="pm-label" for="hour_format"><i class="ph ph-clock-clockwise"></i>{" "}{&i18n.t("oauth_callback.hour_format")}</label>
+                        <select id="hour_format" name="hour_format" class="select" oninput={on_time_pref_change}>
+                            <option value="12">{&i18n.t("settings.12_hour")}</option>
+                            <option value="24">{&i18n.t("settings.24_hour")}</option>
+                        </select>
                     </div>
-
-                    <div class="modal-body">
-                        <form>
-                            <div class="modal-welcome">
-                                <i class="ph ph-hand-waving text-xl"></i>
-                                <p>
-                                    {&i18n.t("oauth_callback.first_time_welcome")}
-                                </p>
-                            </div>
-
-                            <div class="modal-form-group">
-                                <label class="modal-label">
-                                    <i class="ph ph-clock-clockwise"></i>
-                                    <span>{&i18n.t("oauth_callback.hour_format")}</span>
-                                </label>
-                                <select
-                                    id="hour_format"
-                                    name="hour_format"
-                                    class="modal-select"
-                                    oninput={on_time_pref_change}
-                                >
-                                    <option value="12">{&i18n.t("settings.12_hour")}</option>
-                                    <option value="24">{&i18n.t("settings.24_hour")}</option>
-                                </select>
-                            </div>
-
-                            <div class="modal-form-group">
-                                <label class="modal-label">
-                                    <i class="ph ph-globe"></i>
-                                    <span>{&i18n.t("oauth_callback.time_zone")}</span>
-                                </label>
-                                <select
-                                    id="time_zone"
-                                    name="time_zone"
-                                    class="modal-select"
-                                    oninput={on_tz_change}
-                                >
-                                    { for TZ_VARIANTS.iter().map(|tz| render_time_zone_option(*tz)) }
-                                </select>
-                            </div>
-
-                            <div class="modal-form-group">
-                                <label class="modal-label">
-                                    <i class="ph ph-calendar"></i>
-                                    <span>{&i18n.t("oauth_callback.date_format")}</span>
-                                </label>
-                                <select
-                                    id="date_format"
-                                    name="date_format"
-                                    class="modal-select"
-                                    oninput={on_df_change}
-                                >
-                                    <option value="MDY">{"MM-DD-YYYY"}</option>
-                                    <option value="DMY">{"DD-MM-YYYY"}</option>
-                                    <option value="YMD">{"YYYY-MM-DD"}</option>
-                                    <option value="JUL">{ &i18n_date_format_julian }</option>
-                                    <option value="ISO">{ &i18n_date_format_iso8601 }</option>
-                                    <option value="USA">{"MM/DD/YYYY"}</option>
-                                    <option value="EUR">{"DD.MM.YYYY"}</option>
-                                    <option value="JIS">{"YYYY-MM-DD"}</option>
-                                </select>
-                            </div>
-
-                            <button
-                                type="submit"
-                                onclick={on_time_zone_submit}
-                                class="modal-button"
-                            >
-                                <i class="ph ph-check"></i>
-                                <span>{&i18n.t("oauth_callback.save_preferences")}</span>
-                            </button>
-                        </form>
+                    <div class="pm-field">
+                        <label class="pm-label" for="time_zone"><i class="ph ph-globe"></i>{" "}{&i18n.t("oauth_callback.time_zone")}</label>
+                        <select id="time_zone" name="time_zone" class="select" oninput={on_tz_change}>
+                            { for TZ_VARIANTS.iter().map(|tz| render_time_zone_option(*tz)) }
+                        </select>
                     </div>
-                </div>
-            </div>
+                    <div class="pm-field">
+                        <label class="pm-label" for="date_format"><i class="ph ph-calendar"></i>{" "}{&i18n.t("oauth_callback.date_format")}</label>
+                        <select id="date_format" name="date_format" class="select" oninput={on_df_change}>
+                            <option value="MDY">{"MM-DD-YYYY"}</option>
+                            <option value="DMY">{"DD-MM-YYYY"}</option>
+                            <option value="YMD">{"YYYY-MM-DD"}</option>
+                            <option value="JUL">{ &i18n_date_format_julian }</option>
+                            <option value="ISO">{ &i18n_date_format_iso8601 }</option>
+                            <option value="USA">{"MM/DD/YYYY"}</option>
+                            <option value="EUR">{"DD.MM.YYYY"}</option>
+                            <option value="JIS">{"YYYY-MM-DD"}</option>
+                        </select>
+                    </div>
+                </form>
+            </Modal>
         },
         PageState::Success => html! {
             <div class="loading-container">

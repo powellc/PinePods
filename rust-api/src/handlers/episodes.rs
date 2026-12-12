@@ -4,10 +4,11 @@ use axum::http::{StatusCode, header};
 use sqlx::Row;
 use crate::{
     error::{AppError, AppResult},
-    handlers::{extract_api_key, validate_api_key},
+    handlers::{extract_api_key, require_episode_owner, require_episodes_owner, require_valid_api_key},
     models::{BulkEpisodeActionRequest, BulkEpisodeActionResponse},
     AppState,
 };
+use crate::database::dialect::dialect_match;
 
 // Bulk episode action handlers for efficient mass operations
 
@@ -30,7 +31,7 @@ pub async fn bulk_mark_episodes_completed(
     Json(request): Json<BulkEpisodeActionRequest>,
 ) -> AppResult<Json<BulkEpisodeActionResponse>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let calling_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if calling_user_id != request.user_id {
@@ -38,6 +39,7 @@ pub async fn bulk_mark_episodes_completed(
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
+    require_episodes_owner(&state, request.user_id, &request.episode_ids, is_youtube).await?;
     let (processed_count, failed_count) = state.db_pool
         .bulk_mark_episodes_completed(request.episode_ids, request.user_id, is_youtube)
         .await?;
@@ -74,7 +76,7 @@ pub async fn bulk_save_episodes(
     Json(request): Json<BulkEpisodeActionRequest>,
 ) -> AppResult<Json<BulkEpisodeActionResponse>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let calling_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if calling_user_id != request.user_id {
@@ -82,6 +84,7 @@ pub async fn bulk_save_episodes(
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
+    require_episodes_owner(&state, request.user_id, &request.episode_ids, is_youtube).await?;
     let (processed_count, failed_count) = state.db_pool
         .bulk_save_episodes(request.episode_ids, request.user_id, is_youtube)
         .await?;
@@ -118,7 +121,7 @@ pub async fn bulk_queue_episodes(
     Json(request): Json<BulkEpisodeActionRequest>,
 ) -> AppResult<Json<BulkEpisodeActionResponse>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let calling_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if calling_user_id != request.user_id {
@@ -126,15 +129,11 @@ pub async fn bulk_queue_episodes(
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
-    // Bulk "add to queue" lands the batch at the top (in order), consistent with
-    // single-add "play next" semantics.
+    require_episodes_owner(&state, request.user_id, &request.episode_ids, is_youtube).await?;
+    // The batch keeps its order, placed like a single add.
+    let placement = crate::handlers::podcasts::resolve_queue_placement(&state, request.user_id, request.position, None).await?;
     let (processed_count, failed_count) = state.db_pool
-        .bulk_queue_episodes(
-            request.episode_ids,
-            request.user_id,
-            is_youtube,
-            crate::database::QueuePlacement::Top,
-        )
+        .bulk_queue_episodes(request.episode_ids, request.user_id, is_youtube, placement)
         .await?;
 
     let message = if failed_count > 0 {
@@ -169,7 +168,7 @@ pub async fn bulk_download_episodes(
     Json(request): Json<BulkEpisodeActionRequest>,
 ) -> AppResult<Json<BulkEpisodeActionResponse>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let calling_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if calling_user_id != request.user_id {
@@ -177,12 +176,13 @@ pub async fn bulk_download_episodes(
     }
 
     // Check if server downloads are enabled
-    let downloads_enabled = state.db_pool.download_status().await?;
+    let downloads_enabled = state.downloads_enabled().await?;
     if !downloads_enabled {
         return Err(AppError::forbidden("Server downloads are disabled by the administrator."));
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
+    require_episodes_owner(&state, request.user_id, &request.episode_ids, is_youtube).await?;
     let mut processed_count = 0;
     let mut failed_count = 0;
 
@@ -238,7 +238,7 @@ pub async fn bulk_delete_downloaded_episodes(
     Json(request): Json<BulkEpisodeActionRequest>,
 ) -> AppResult<Json<BulkEpisodeActionResponse>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let calling_user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
     if calling_user_id != request.user_id {
@@ -246,9 +246,14 @@ pub async fn bulk_delete_downloaded_episodes(
     }
 
     let is_youtube = request.is_youtube.unwrap_or(false);
-    let (processed_count, failed_count) = state.db_pool
-        .bulk_delete_downloaded_episodes(request.episode_ids, request.user_id, is_youtube)
-        .await?;
+    require_episodes_owner(&state, request.user_id, &request.episode_ids, is_youtube).await?;
+    let (mut processed_count, mut failed_count) = (0, 0);
+    for episode_id in request.episode_ids {
+        match crate::handlers::podcasts::delete_download(&state, request.user_id, episode_id, is_youtube).await {
+            Ok(true) => processed_count += 1,
+            _ => failed_count += 1,
+        }
+    }
 
     let message = if failed_count > 0 {
         format!("Deleted {} downloaded episodes, {} failed or were not found", processed_count, failed_count)
@@ -282,10 +287,11 @@ pub async fn share_episode(
     headers: HeaderMap,
 ) -> AppResult<Json<serde_json::Value>> {
     let api_key = extract_api_key(&headers)?;
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     // Get the user ID from the API key
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    require_episode_owner(&state, user_id, episode_id, false).await?;
     
     // Generate unique share code and expiration date
     let share_code = uuid::Uuid::new_v4().to_string();
@@ -364,23 +370,26 @@ pub async fn download_episode_file(
         return Err(AppError::unauthorized("API key is required"));
     };
     
-    validate_api_key(&state, &api_key).await?;
+    require_valid_api_key(&state, &api_key).await?;
     
     let user_id = state.db_pool.get_user_id_from_api_key(&api_key).await?;
+    // The download uses the owning podcast's stored feed credentials: owner only.
+    require_episode_owner(&state, user_id, episode_id, false).await?;
     
     // Get episode metadata
-    let episode_info = match &state.db_pool {
-        crate::database::DatabasePool::Postgres(pool) => {
-            let row = sqlx::query(r#"
+    let episode_info = dialect_match!(&state.db_pool, {
+        pg(pool) => {
+            let row = q::query(r#"
                 SELECT e."episodeurl", e."episodetitle", p."podcastname",
                        e."episodepubdate", p."author", e."episodeartwork", p."artworkurl",
                        e."episodedescription", p."username", p."password",
                        p."feedurl", e."episodeguid", e."episodeduration"
                 FROM "Episodes" e
-                JOIN "Podcasts" p ON e."podcastid" = p."podcastid"
+                JOIN "Podcasts" p ON e."feedid" = p."feedid" AND p."userid" = $2
                 WHERE e."episodeid" = $1
             "#)
             .bind(episode_id)
+            .bind(user_id)
             .fetch_one(pool)
             .await?;
 
@@ -399,17 +408,18 @@ pub async fn download_episode_file(
                 row.try_get::<Option<String>, _>("episodeguid")?,
                 row.try_get::<Option<i32>, _>("episodeduration")?
             )
-        }
-        crate::database::DatabasePool::MySQL(pool) => {
+        },
+        mysql(pool) => {
             let row = sqlx::query("
                 SELECT e.EpisodeURL, e.EpisodeTitle, p.PodcastName,
                        e.EpisodePubDate, p.Author, e.EpisodeArtwork, p.ArtworkURL,
                        e.EpisodeDescription, p.Username, p.Password,
                        p.FeedURL, e.EpisodeGUID, e.EpisodeDuration
                 FROM Episodes e
-                JOIN Podcasts p ON e.PodcastID = p.PodcastID
+                JOIN Podcasts p ON e.FeedID = p.FeedID AND p.UserID = ?
                 WHERE e.EpisodeID = ?
             ")
+            .bind(user_id)
             .bind(episode_id)
             .fetch_one(pool)
             .await?;
@@ -429,8 +439,8 @@ pub async fn download_episode_file(
                 row.try_get::<Option<String>, _>("EpisodeGUID")?,
                 row.try_get::<Option<i32>, _>("EpisodeDuration")?
             )
-        }
-    };
+        },
+    });
 
     let (episode_url, episode_title, podcast_name, pub_date, author, episode_artwork, artwork_url, description, feed_username, feed_password, feed_url, episode_guid, episode_duration) = episode_info;
 
@@ -442,10 +452,8 @@ pub async fn download_episode_file(
             .get(&episode_url)
             .header("User-Agent", user_agent)
             .header("Accept", "*/*");
-        if let (Some(ref username), Some(ref password)) = (&feed_username, &feed_password) {
-            if !username.is_empty() {
-                request = request.basic_auth(username, Some(password));
-            }
+        if let Some((username, password)) = crate::services::http::feed_credentials(feed_username.as_deref(), feed_password.as_deref()) {
+            request = request.basic_auth(username, Some(password));
         }
         request
     };

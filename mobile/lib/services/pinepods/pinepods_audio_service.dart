@@ -1,6 +1,7 @@
 // lib/services/pinepods/pinepods_audio_service.dart
 
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:pinepods_mobile/entities/downloadable.dart';
 import 'package:pinepods_mobile/entities/episode.dart';
 import 'package:pinepods_mobile/entities/pinepods_episode.dart';
@@ -11,8 +12,12 @@ import 'package:pinepods_mobile/services/audio/audio_player_service.dart';
 import 'package:pinepods_mobile/services/nowplaying/nowplaying_service.dart';
 import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
+import 'package:pinepods_mobile/services/pinepods/progress_tracker.dart';
 import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
 import 'package:logging/logging.dart';
+
+/// An episode to play next, and how to play it.
+typedef _NextEpisode = ({PinepodsEpisode episode, int? playlistId, bool skipQueue, bool fromQueue});
 
 class PinepodsAudioService {
   final log = Logger('PinepodsAudioService');
@@ -24,8 +29,21 @@ class PinepodsAudioService {
   /// routed through it so it syncs even when the device was offline.
   OfflineActionQueue? _actionQueue;
 
-  Timer? _episodeUpdateTimer;
-  Timer? _userStatsTimer;
+  /// Now-playing heartbeat (and the look-ahead for the next episode).
+  Timer? _heartbeatTimer;
+
+  /// Follows the playing episode and says when there is progress to report.
+  final _tracker = ProgressTracker();
+  StreamSubscription<PositionState>? _positionSub;
+
+  /// Audio is coming out: playing, not paused and not buffering.
+  bool _audible = false;
+
+  /// Where the episode being started is meant to begin, until the player has
+  /// got there. Positions seen before that (the last episode's, or zero while
+  /// the new one loads) aren't the user's and must not be reported.
+  double? _awaitedStart;
+  DateTime? _audibleSince;
   int? _currentEpisodeId;
   int? _currentUserId;
   bool _isYoutube = false;
@@ -44,8 +62,15 @@ class PinepodsAudioService {
   /// Optional: a null service, or one that isn't connected, never affects playback.
   NowPlayingService? _nowPlayingService;
 
+  /// AI transcript lines for the playing episode; empty when it has none.
+  final ValueNotifier<List<TranscriptCue>> transcriptCues = ValueNotifier(const []);
+
+  /// Ad ranges (seconds) being skipped in the playing episode.
+  final ValueNotifier<List<({double start, double end})>> skippedAds = ValueNotifier(const []);
+
   /// Public getters used by the now-playing reporter.
   int? get currentEpisodeId => _currentEpisodeId;
+  int? get currentPodcastId => _currentPodcastId;
   bool get isYoutube => _isYoutube;
 
   /// The playlist the current episode is being played from, if any. Used to
@@ -53,13 +78,20 @@ class PinepodsAudioService {
   /// (NativeAudioPlayerService.setPlaylistContext is a no-op, so we track it here.)
   int? _currentPlaylistId;
 
+  final _completedEpisodes = StreamController<({int episodeId, bool isYoutube})>.broadcast();
+
+  /// Episodes that just played to the end, so open screens can show them
+  /// finished without reloading.
+  Stream<({int episodeId, bool isYoutube})> get completedEpisodes => _completedEpisodes.stream;
+
+  /// Podcast id of the playing episode, once known, so the end-of-episode
+  /// advance doesn't have to fetch it again.
+  int? _currentPodcastId;
+
   /// Duration (seconds) the server currently has stored for the playing episode.
   /// Used to detect when the decoded length differs so we can correct it.
   int? _currentEpisodeDuration;
-  double _lastRecordedPosition = 0;
-  bool _isSyncingPosition = false;
-  bool _hasPendingPositionSync = false;
-  
+
   /// Callbacks for pause/stop events
   Function()? _onPauseCallback;
   Function()? _onStopCallback;
@@ -76,7 +108,15 @@ class PinepodsAudioService {
     _playingStateSub = _audioPlayerService.playingState?.listen((state) {
       _isPlaying =
           state == AudioState.playing || state == AudioState.buffering;
+      final audible = state == AudioState.playing;
+      if (audible == _audible) return;
+      _audible = audible;
+      // A pause from anywhere (headset, lock screen, a call, the car) lands
+      // here, so the position is saved the moment playback stops.
+      _observe();
+      if (_heartbeatTimer != null) _startHeartbeat();
     });
+    _positionSub = _audioPlayerService.playPosition?.listen((_) => _observe());
   }
 
   /// Wire up the offline outbox (called once during app start-up).
@@ -94,32 +134,93 @@ class PinepodsAudioService {
     _audioPlayerService.setPlaylistContext(playlistId);
   }
 
-  /// Record a playback position, routing through the offline outbox when one is
-  /// configured so the update survives being offline. Falls back to a direct
-  /// (error-isolated) call otherwise.
-  Future<void> _recordPosition(int episodeId, int userId, double positionSeconds) async {
+  /// Hand a progress report to the offline outbox, which sends it now or when
+  /// there is a connection. Without an outbox it is sent directly, best effort.
+  Future<void> _queueProgress(ProgressUpdate update) async {
     final queue = _actionQueue;
     if (queue != null) {
-      await queue.enqueuePosition(episodeId, userId, positionSeconds, _isYoutube);
+      await queue.enqueueProgress(update);
       return;
     }
     try {
-      await _pinepodsService.recordListenDuration(episodeId, userId, positionSeconds, _isYoutube);
+      await _pinepodsService.sendProgress([
+        {
+          'episode_id': update.episodeId,
+          'is_youtube': update.isYoutube,
+          'position': update.position,
+          'at': update.at.millisecondsSinceEpoch,
+          'listened': update.listened,
+          'finished': update.finished,
+          if (update.speedSaved != 0) 'speed_saved': update.speedSaved,
+          if (update.silenceSkipped != 0) 'silence_skipped': update.silenceSkipped,
+          if (update.adsSkipped != 0) 'ads_skipped': update.adsSkipped,
+          if (update.downloaded) 'downloaded': true,
+          if (update.duration != null) 'duration': update.duration,
+        },
+      ]);
+    } on ProgressUnsupportedException {
+      try {
+        await _pinepodsService.recordListenDuration(update.episodeId, update.userId, update.position, update.isYoutube);
+        if (update.finished) {
+          await _pinepodsService.markEpisodeCompleted(update.episodeId, update.userId, update.isYoutube);
+        }
+      } catch (e) {
+        log.fine('Could not record progress (continuing): $e');
+      }
     } catch (e) {
-      log.fine('Could not record position (continuing): $e');
+      log.fine('Could not record progress (continuing): $e');
     }
   }
 
-  /// Play a PinePods episode with full server integration
+  /// Where to resume [episode], in seconds: progress made on this device that
+  /// the server doesn't have yet, else [serverPosition] when one was fetched,
+  /// else what the (possibly stale) list data says. A position at the very end
+  /// starts the episode over.
+  Future<double> _resolveResumePosition(PinepodsEpisode episode, {double? serverPosition}) async {
+    final duration = episode.episodeDuration.toDouble();
+    final pending = await _actionQueue?.pendingProgress(episode.episodeId, episode.isYoutube);
+    if (pending != null) {
+      return pending.finished ? 0 : resumeFrom(pending.position ?? 0, duration);
+    }
+    return resumeFrom(serverPosition ?? (episode.listenDuration ?? 0).toDouble(), duration);
+  }
+
+  /// How long a streamed start waits for the server's resume position and
+  /// playback settings before starting from what it already knows.
+  static const startWait = Duration(milliseconds: 1500);
+
+  /// Play [episode] from [seconds] (a transcript search hit): a seek when it's
+  /// the episode loaded now, otherwise a start at that point.
+  Future<void> playFrom(PinepodsEpisode episode, double seconds) async {
+    if (_currentEpisodeId == episode.episodeId && _audioPlayerService.nowPlaying != null) {
+      await _audioPlayerService.seek(position: seconds.floor());
+      await _audioPlayerService.play();
+      return;
+    }
+    await playPinepodsEpisode(pinepodsEpisode: episode, startAt: seconds);
+  }
+
+  /// Play a PinePods episode with full server integration. [startAt] (seconds)
+  /// starts there instead of at the saved position.
   Future<void> playPinepodsEpisode({
     required PinepodsEpisode pinepodsEpisode,
     bool resume = true,
     bool skipQueue = false,
     int? playlistId,
+    double? startAt,
   }) async {
     _currentPlaylistId = playlistId;
     _audioPlayerService.setPlaylistContext(playlistId);
+    final prepWatch = Stopwatch()..start();
     try {
+      // Where the episode being replaced was left.
+      await _endTracking();
+      // Not on the server (an unfollowed podcast's feed): nothing to track.
+      if (pinepodsEpisode.episodeId == 0) {
+        await _playUntracked(pinepodsEpisode);
+        return;
+      }
+
       final settings = _settingsBloc.currentSettings;
       final userId = settings.pinepodsUserId;
 
@@ -134,26 +235,27 @@ class PinepodsAudioService {
       // Use the episode ID that's already available from the PinepodsEpisode
       final episodeId = pinepodsEpisode.episodeId;
 
-      if (episodeId == 0) {
-        log.warning('Episode ID is 0 - cannot track playback');
-        return;
-      }
-
       _currentEpisodeId = episodeId;
       _currentEpisodeDuration = pinepodsEpisode.episodeDuration;
       _currentTitle = pinepodsEpisode.episodeTitle;
       _currentArtwork = pinepodsEpisode.episodeArtwork;
+      final knownPodcastId = pinepodsEpisode.podcastId;
+      _currentPodcastId = knownPodcastId != null && knownPodcastId > 0 ? knownPodcastId : null;
+      transcriptCues.value = const [];
+      skippedAds.value = const [];
 
       // Is there a local download for this episode? If so we play the on-disk
       // file and tolerate the server being unreachable for everything else.
       final localDownload = await _audioPlayerService.findDownloadedEpisode(episodeId);
-      final hasLocalDownload = localDownload != null;
+
+      // Push any progress saved while offline before this playback adds more.
+      unawaited(_actionQueue?.flush());
 
       // Offline-first fast path (#935): a local download plays entirely from
       // disk, so start it immediately and defer every server round-trip. This
       // means tapping a downloaded episode with the server unreachable begins
       // playback right away instead of stalling ~30s on API timeouts.
-      if (hasLocalDownload) {
+      if (localDownload != null) {
         final localEpisode = _convertToEpisode(
           pinepodsEpisode,
           PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
@@ -176,189 +278,282 @@ class PinepodsAudioService {
         localEpisode.transcriptId = localDownload.transcriptId;
         log.info('Playing local download for episode $episodeId (offline fast path)');
 
-        await _audioPlayerService.playEpisode(episode: localEpisode, resume: resume);
+        final initialPosition = startAt ?? (resume ? await _resolveResumePosition(pinepodsEpisode) : 0.0);
+        if (resume || startAt != null) localEpisode.position = (initialPosition * 1000).round();
 
-        // Add to history via the offline outbox (buffered locally when offline).
-        final initialPosition =
-            resume ? (pinepodsEpisode.listenDuration ?? 0).toDouble() : 0.0;
-        await _recordPosition(episodeId, userId, initialPosition);
-
-        _startPeriodicUpdates();
-        _isPlaying = true;
-        _reportNowPlaying();
-
-        // Apply server-side niceties (speed, skip ranges, queue anchor, played
-        // count) in the background. Best-effort — never blocks/fails playback.
-        unawaited(_enrichLocalPlayback(
+        await _audioPlayerService.playEpisode(episode: localEpisode, resume: resume || startAt != null, playbackSpeed: null);
+        await _onStarted(
           pinepodsEpisode: pinepodsEpisode,
-          episodeId: episodeId,
+          episode: localEpisode,
           userId: userId,
           resume: resume,
           skipQueue: skipQueue,
-        ));
+          initialPosition: initialPosition,
+          playDetails: null,
+          lateDetails: null,
+          podcast2Data: null,
+        );
         return;
       }
 
-      // Streaming / server-backed path: these values are required up front (no
-      // local file to fall back to), so we fetch them before playback starts.
-      // Get podcast ID for settings, and podcast 2.0 data (chapters/persons/
-      // transcripts) in parallel - these two calls don't depend on each other,
-      // and running them sequentially only adds latency before playback starts.
-      // Both tolerate offline / failures.
-      final results = await Future.wait<dynamic>([
-        _pinepodsService.getPodcastIdFromEpisode(
-          episodeId,
-          userId,
-          pinepodsEpisode.isYoutube,
-        ).catchError((e) {
-          log.fine('Could not fetch podcast id (continuing): $e');
-          return 0;
-        }),
-        _pinepodsService.fetchPodcasting2Data(episodeId, userId).catchError((e) {
-          log.fine('Could not fetch podcast 2.0 data (continuing): $e');
+      // Streaming: only the resume position and the playback settings (speed,
+      // intro skip) matter before audio starts. Both are fetched in parallel
+      // and waited on for at most [startWait]; chapters, people and transcript
+      // links fill in once playback is underway.
+      final podcast2Data = _pinepodsService.fetchPodcasting2Data(episodeId, userId).catchError((e) {
+        log.fine('Could not fetch podcast 2.0 data (continuing): $e');
+        return null;
+      });
+      final playDetailsFetch = _fetchPlayDetails(pinepodsEpisode, userId);
+      final startData = await Future.wait<dynamic>([
+        (resume && startAt == null
+                ? getServerPositionForEpisode(episodeId, userId, pinepodsEpisode.isYoutube)
+                : Future<double?>.value(null))
+            .timeout(startWait, onTimeout: () {
+          log.info('Server position slow for episode $episodeId; starting from the known position');
           return null;
         }),
+        playDetailsFetch.timeout(startWait, onTimeout: () => null),
       ]);
-      final podcastId = results[0] as int;
-      final podcast2Data = results[1] as Map<String, dynamic>?;
-
-      // Get playback settings (speed, skip times). This already returns sane
-      // defaults on failure.
-      final playDetails = await _pinepodsService.getPlayEpisodeDetails(
-        userId,
-        podcastId,
-        pinepodsEpisode.isYoutube,
-      );
+      final initialPosition = startAt ??
+          (resume
+              ? await _resolveResumePosition(pinepodsEpisode, serverPosition: startData[0] as double?)
+              : 0.0);
+      final playDetails = startData[1] as PlayEpisodeDetails?;
 
       // Convert PinepodsEpisode to Episode for the audio player
-      final episode = _convertToEpisode(pinepodsEpisode, playDetails, podcast2Data);
+      final episode = _convertToEpisode(
+        pinepodsEpisode,
+        playDetails ?? PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
+        null,
+      );
+      if (resume || startAt != null) episode.position = (initialPosition * 1000).round();
 
-      // Start playing with the existing audio service
-      await _audioPlayerService.playEpisode(episode: episode, resume: resume);
+      // Skip the intro by starting past it rather than seeking once it plays.
+      final introSkip = !resume && startAt == null ? playDetails?.startSkip ?? 0 : 0;
+      if (introSkip > 0) episode.position = introSkip * 1000;
 
-      // Apply server-side speed after episode starts — overrides any locally stored speed
-      await _audioPlayerService.setPlaybackSpeed(playDetails.playbackSpeed);
+      log.info('Streamed start ready to play after ${prepWatch.elapsedMilliseconds}ms of server lookups');
 
-      // Handle skip intro if enabled and episode just started
-      if (playDetails.startSkip > 0 && !resume) {
-        await Future.delayed(const Duration(milliseconds: 500)); // Wait for player to initialize
-        await _audioPlayerService.seek(position: playDetails.startSkip);
-      }
+      // Only apply the server speed if it's a real per-podcast override, not the echoed-back default (#882, #963).
+      await _audioPlayerService.playEpisode(
+        episode: episode,
+        resume: resume || startAt != null || introSkip > 0,
+        playbackSpeed: playDetails != null && playDetails.playbackSpeedCustomized ? playDetails.playbackSpeed : null,
+      );
 
-      // Silence (#727) + ad-skip (#790): fetch and apply the server-detected
-      // skip ranges for this episode. Decoupled from the silence toggle so ads
-      // skip even when silence-trim is off.
-      await refreshSkipSegments(episodeId, userId, podcastId);
-
-      // Add to history. Routes through the offline outbox so it is not lost when
-      // the device is offline (e.g. playing a local download on a plane).
-      final initialPosition = resume ? (pinepodsEpisode.listenDuration ?? 0).toDouble() : 0.0;
-      await _recordPosition(episodeId, userId, initialPosition);
-
-      // Playing an episode makes it the queue anchor: move it to the top of the
-      // queue (inserting it if not already queued). Skipped for playlist/serial
-      // auto-play-next contexts, which stay out of the queue.
-      bool shouldQueue = !skipQueue;
-      if (shouldQueue) {
-        try {
-          final autoPlayNext = await _pinepodsService.getAutoPlayNextStatus(podcastId, userId);
-          if (autoPlayNext) {
-            shouldQueue = false;
-          }
-        } catch (e) {
-          log.fine('Could not check auto-play-next status: $e');
-        }
-      }
-      if (shouldQueue) {
-        try {
-          await _pinepodsService.moveQueueEpisodeToTop(
-            episodeId,
-            userId,
-            pinepodsEpisode.isYoutube,
-          );
-        } catch (e) {
-          log.fine('Could not move episode to top of queue (continuing): $e');
-        }
-      }
-
-      // Increment played count (tolerate offline / failures)
-      try {
-        await _pinepodsService.incrementPlayed(userId);
-      } catch (e) {
-        log.fine('Could not increment played count (continuing): $e');
-      }
-
-      // Start periodic updates
-      _startPeriodicUpdates();
-
-      // Report the new now-playing state immediately so other devices see the
-      // switch without waiting for the next tick (best-effort).
-      _isPlaying = true;
-      _reportNowPlaying();
+      await _onStarted(
+        pinepodsEpisode: pinepodsEpisode,
+        episode: episode,
+        userId: userId,
+        resume: resume,
+        skipQueue: skipQueue,
+        initialPosition: initialPosition,
+        playDetails: playDetails,
+        lateDetails: playDetails == null ? playDetailsFetch : null,
+        podcast2Data: podcast2Data,
+      );
     } catch (e) {
       log.severe('Error playing PinePods episode: $e');
       rethrow;
     }
   }
 
-  /// Background, best-effort application of server-side playback niceties for a
-  /// local download that is already playing (speed override, intro skip, ad/
-  /// silence skip ranges, queue anchoring, played count). Runs unawaited and
-  /// never throws; when the server is unreachable these calls fail fast / return
-  /// defaults and local playback is unaffected. The [_currentEpisodeId] guards
-  /// avoid applying stale enrichment if the user has since switched episodes.
-  Future<void> _enrichLocalPlayback({
+  /// The podcast's playback settings, looking up its id first when the list
+  /// data didn't carry it. Null when the server can't be reached.
+  Future<PlayEpisodeDetails?> _fetchPlayDetails(PinepodsEpisode episode, int userId) async {
+    try {
+      final podcastId = await _podcastIdFor(episode, userId);
+      return await _pinepodsService.getPlayEpisodeDetails(userId, podcastId, episode.isYoutube);
+    } catch (e) {
+      log.fine('Could not fetch play details (continuing): $e');
+      return null;
+    }
+  }
+
+  /// The podcast id for [episode] (0 when unknown), cached for the episode
+  /// now playing so completion handling doesn't look it up again.
+  Future<int> _podcastIdFor(PinepodsEpisode episode, int userId) async {
+    final known = episode.podcastId;
+    if (known != null && known > 0) return known;
+    if (_currentEpisodeId == episode.episodeId && _currentPodcastId != null) return _currentPodcastId!;
+    final podcastId = await _pinepodsService
+        .getPodcastIdFromEpisode(episode.episodeId, userId, episode.isYoutube)
+        .catchError((e) {
+      log.fine('Could not fetch podcast id (continuing): $e');
+      return 0;
+    });
+    if (_currentEpisodeId == episode.episodeId && podcastId > 0) _currentPodcastId = podcastId;
+    return podcastId;
+  }
+
+  /// Bookkeeping once native playback has been asked to start: record the
+  /// play in history, start the periodic syncs, then apply the server-side
+  /// extras in the background so they never hold up or fail playback.
+  Future<void> _onStarted({
     required PinepodsEpisode pinepodsEpisode,
-    required int episodeId,
+    required Episode episode,
     required int userId,
     required bool resume,
     required bool skipQueue,
+    required double initialPosition,
+    required PlayEpisodeDetails? playDetails,
+    required Future<PlayEpisodeDetails?>? lateDetails,
+    required Future<Map<String, dynamic>?>? podcast2Data,
   }) async {
+    // Progress is followed from the moment the player reaches the starting
+    // position. The start itself isn't reported: that position is what was
+    // last saved somewhere, not something heard here.
+    _awaitedStart = initialPosition;
+    _audibleSince = null;
+
+    _startHeartbeat();
+    _isPlaying = true;
+    _reportNowPlaying();
+
+    unawaited(_applyServerExtras(
+      pinepodsEpisode: pinepodsEpisode,
+      episode: episode,
+      userId: userId,
+      resume: resume,
+      skipQueue: skipQueue,
+      playDetails: playDetails,
+      lateDetails: lateDetails,
+      podcast2Data: podcast2Data,
+    ));
+  }
+
+  /// Best-effort, background application of everything that doesn't need to
+  /// be in place before audio starts: playback settings that missed the start
+  /// window, skip ranges, chapters/people/transcript links, queue anchoring
+  /// and the played count. The independent calls run concurrently, and the
+  /// [_currentEpisodeId] guards drop results for an episode no longer playing.
+  Future<void> _applyServerExtras({
+    required PinepodsEpisode pinepodsEpisode,
+    required Episode episode,
+    required int userId,
+    required bool resume,
+    required bool skipQueue,
+    required PlayEpisodeDetails? playDetails,
+    required Future<PlayEpisodeDetails?>? lateDetails,
+    required Future<Map<String, dynamic>?>? podcast2Data,
+  }) async {
+    final episodeId = pinepodsEpisode.episodeId;
+    bool stillPlaying() => _currentEpisodeId == episodeId;
+
     try {
-      final podcastId = await _pinepodsService
-          .getPodcastIdFromEpisode(episodeId, userId, pinepodsEpisode.isYoutube)
-          .catchError((_) => 0);
+      final podcastId = await _podcastIdFor(pinepodsEpisode, userId);
+      if (!stillPlaying()) return;
 
-      final playDetails = await _pinepodsService
-          .getPlayEpisodeDetails(userId, podcastId, pinepodsEpisode.isYoutube);
-
-      if (_currentEpisodeId == episodeId) {
-        await _audioPlayerService.setPlaybackSpeed(playDetails.playbackSpeed);
-
-        if (playDetails.startSkip > 0 && !resume) {
-          await _audioPlayerService.seek(position: playDetails.startSkip);
+      Future<void> lateSettings() async {
+        if (playDetails != null) return;
+        // A streamed start that outwaited the settings keeps that request.
+        final details = await (lateDetails ?? _fetchPlayDetails(pinepodsEpisode, userId));
+        if (details == null || !stillPlaying()) return;
+        if (details.playbackSpeedCustomized) {
+          await _audioPlayerService.setPlaybackSpeed(details.playbackSpeed, persist: false);
         }
-
-        await refreshSkipSegments(episodeId, userId, podcastId);
+        final position = _audioPlayerService.playPosition?.valueOrNull?.position.inSeconds ?? 0;
+        if (details.startSkip > 0 && !resume && position < details.startSkip) {
+          await _audioPlayerService.seek(position: details.startSkip);
+        }
       }
 
-      if (!skipQueue) {
-        bool shouldQueue = true;
+      Future<void> episodeDetails() async {
+        final data = await podcast2Data;
+        if (data == null || !stillPlaying()) return;
+        final withDetails = _convertToEpisode(
+          pinepodsEpisode,
+          PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
+          data,
+        );
+        _audioPlayerService.updateNowPlayingDetails(episode.guid, (e) {
+          e.chapters = withDetails.chapters;
+          e.chaptersUrl = withDetails.chaptersUrl;
+          e.persons = withDetails.persons;
+          e.transcriptUrls = withDetails.transcriptUrls;
+        });
+      }
+
+      Future<void> anchorInQueue() async {
+        bool autoPlayNext = false;
         try {
-          final autoPlayNext =
-              await _pinepodsService.getAutoPlayNextStatus(podcastId, userId);
-          if (autoPlayNext) shouldQueue = false;
+          autoPlayNext = await _pinepodsService.getAutoPlayNextStatus(podcastId, userId);
         } catch (e) {
           log.fine('Could not check auto-play-next status: $e');
         }
-        if (shouldQueue) {
-          try {
-            await _pinepodsService.moveQueueEpisodeToTop(
-                episodeId, userId, pinepodsEpisode.isYoutube);
-          } catch (e) {
-            log.fine('Could not move episode to top of queue (continuing): $e');
-          }
+        // Playing an episode makes it the queue anchor: move it to the top of
+        // the queue (inserting it if not already queued). Skipped for
+        // playlist/serial auto-play-next contexts, which stay out of the queue.
+        if (skipQueue || autoPlayNext) return;
+        try {
+          await _pinepodsService.moveQueueEpisodeToTop(episodeId, userId, pinepodsEpisode.isYoutube);
+        } catch (e) {
+          log.fine('Could not move episode to top of queue (continuing): $e');
         }
       }
 
-      try {
-        await _pinepodsService.incrementPlayed(userId);
-      } catch (e) {
-        log.fine('Could not increment played count (continuing): $e');
+      Future<void> loadTranscript() async {
+        try {
+          final transcript = await _pinepodsService.getEpisodeTranscript(episodeId, userId);
+          if (transcript != null && stillPlaying()) transcriptCues.value = transcript.cues;
+        } catch (e) {
+          log.fine('Could not load transcript (continuing): $e');
+        }
       }
+
+      Future<void> countPlay() async {
+        try {
+          await _pinepodsService.incrementPlayed(userId);
+        } catch (e) {
+          log.fine('Could not increment played count (continuing): $e');
+        }
+      }
+
+      await Future.wait([
+        lateSettings(),
+        // Silence (#727) + ad-skip (#790): fetch and apply the server-detected
+        // skip ranges for this episode. Decoupled from the silence toggle so
+        // ads skip even when silence-trim is off.
+        refreshSkipSegments(episodeId, userId, podcastId),
+        episodeDetails(),
+        anchorInQueue(),
+        loadTranscript(),
+        countPlay(),
+      ]);
     } catch (e) {
-      log.fine('Local playback enrichment failed (continuing): $e');
+      log.fine('Applying server extras failed (continuing): $e');
     }
+  }
+
+  /// Play an episode the server has no record of straight from its feed URL,
+  /// with no position sync, history, queue or skip ranges. Clears the previous
+  /// episode's tracking so its timers don't keep reporting under the old id.
+  Future<void> _playUntracked(PinepodsEpisode pinepodsEpisode) async {
+    if (pinepodsEpisode.episodeUrl.isEmpty) {
+      throw Exception('Episode has no audio URL');
+    }
+    _stopHeartbeat();
+    _currentEpisodeId = null;
+    _currentPodcastId = null;
+    transcriptCues.value = const [];
+    skippedAds.value = const [];
+    _currentEpisodeDuration = null;
+    _currentTitle = pinepodsEpisode.episodeTitle;
+    _currentArtwork = pinepodsEpisode.episodeArtwork;
+    _isYoutube = false;
+
+    final episode = _convertToEpisode(
+      pinepodsEpisode,
+      PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
+      null,
+    );
+    log.info('Playing untracked episode: ${pinepodsEpisode.episodeTitle}');
+    await _audioPlayerService.playEpisode(episode: episode, resume: false, playbackSpeed: null);
+    // Drop skip ranges left over from the previous episode.
+    await _audioPlayerService.applyEpisodeSkipSegments(
+        silenceEnabled: false, silenceRanges: const [], adRanges: const []);
+    _isPlaying = true;
   }
 
   /// Report this device's current playback to the now-playing socket. Purely
@@ -374,7 +569,7 @@ class PinepodsAudioService {
     // below runs before that, inside a try that would rethrow and break playback.
     final positionState = _audioPlayerService.playPosition?.valueOrNull;
     final positionSec =
-        positionState?.position.inSeconds.toDouble() ?? _lastRecordedPosition;
+        positionState?.position.inSeconds.toDouble() ?? _tracker.position ?? 0;
     final durationSec = (positionState != null && positionState.length.inSeconds > 0)
         ? positionState.length.inSeconds.toDouble()
         : (_currentEpisodeDuration ?? 0).toDouble();
@@ -399,10 +594,16 @@ class PinepodsAudioService {
   ///
   /// Safe to call again mid-episode (e.g. after a Confirm/Deny/Detect in the UI)
   /// to re-supply the native layer — do NOT cache a one-time snapshot.
+  ///
+  /// Ad times only fit the copy of the audio they were found on (dynamically
+  /// inserted ads differ between fetches), so ads are held back unless the
+  /// playing copy is the user's matching server download or has the same length
+  /// as the analyzed one.
   Future<void> refreshSkipSegments(int episodeId, int userId, int podcastId) async {
     try {
       final trimSettings = await _pinepodsService.getSilenceTrim(userId, podcastId);
-      final fetched = await _pinepodsService.getEpisodeSkipSegments(episodeId, userId);
+      final info = await _pinepodsService.getEpisodeSkipInfo(episodeId, userId);
+      final fetched = info.segments;
 
       final silenceRanges = trimSettings.enabled
           ? fetched
@@ -414,141 +615,137 @@ class PinepodsAudioService {
           .where((s) => s.isActiveAd)
           .map((s) => {'start': s.startTime, 'end': s.endTime})
           .toList();
+      final adAudio = info.adAudio;
+      final url = _audioPlayerService.nowPlaying?.contentUrl ?? '';
+      final playingServerCopy = url.contains('/api/data/stream/');
+      final adsFitNow = adAudio == null ||
+          adAudio.fits(0, playingServerCopy: playingServerCopy);
 
-      await _audioPlayerService.applyEpisodeSkipSegments(
-        silenceEnabled: trimSettings.enabled,
-        silenceRanges: silenceRanges,
-        adRanges: adRanges,
-      );
+      Future<void> apply(List<Map<String, double>> ads) {
+        skippedAds.value = [for (final a in ads) (start: a['start']!, end: a['end']!)];
+        _tracker.skipRanges = [
+          for (final r in silenceRanges) (start: r['start']!, end: r['end']!, ad: false),
+          for (final a in ads) (start: a['start']!, end: a['end']!, ad: true),
+        ];
+        return _audioPlayerService.applyEpisodeSkipSegments(
+          silenceEnabled: trimSettings.enabled,
+          silenceRanges: silenceRanges,
+          adRanges: ads,
+        );
+      }
+
+      if (_currentEpisodeId != episodeId) return;
+      await apply(adsFitNow ? adRanges : []);
+
+      // The length decides whether the ads fit; it arrives once the player has
+      // loaded the episode, so add the ads then without holding up playback.
+      if (!adsFitNow && adRanges.isNotEmpty) {
+        unawaited(_playbackLength(url).then((length) async {
+          if (_currentEpisodeId != episodeId) return;
+          if (length != null &&
+              adAudio.fits(length, playingServerCopy: playingServerCopy)) {
+            await apply(adRanges);
+          } else {
+            log.info('Holding back ad skips for episode $episodeId: the playing '
+                "copy doesn't match the one ads were detected on "
+                '(${adAudio.download}, length $length vs ${adAudio.analyzedDuration})');
+          }
+        }));
+      }
     } catch (e) {
       log.fine('Could not apply skip segments (continuing): $e');
     }
   }
 
-  /// Start periodic updates to server
-  void _startPeriodicUpdates() {
-    _stopPeriodicUpdates(); // Clean up any existing timers
+  /// The length (seconds) the player reports for [contentUrl], or null if it
+  /// doesn't within 30s.
+  Future<double?> _playbackLength(String contentUrl) async {
+    final positions = _audioPlayerService.playPosition;
+    if (positions == null) return null;
+    try {
+      final state = await positions
+          .where((p) =>
+              p.length.inMilliseconds > 0 && p.episode?.contentUrl == contentUrl)
+          .first
+          .timeout(const Duration(seconds: 30));
+      return state.length.inMilliseconds / 1000.0;
+    } catch (_) {
+      return null;
+    }
+  }
 
-    // Episode position updates every 15 seconds (more frequent for reliability).
-    // Also drives the best-effort now-playing report, which doubles as the
-    // snapshot-TTL heartbeat while paused (the timer keeps running until dispose).
-    _episodeUpdateTimer = Timer.periodic(
-      const Duration(seconds: 15),
+  /// Keep this device listed for the user's other devices, and look ahead for
+  /// the next episode. Slower while paused: the listing only has to outlive
+  /// its 45s expiry on the server.
+  void _startHeartbeat() {
+    _stopHeartbeat();
+    _heartbeatTimer = Timer.periodic(
+      Duration(seconds: _isPlaying ? 15 : 30),
       (_) {
-        _safeUpdateEpisodePosition();
         _reportNowPlaying();
+        if (_isPlaying) prefetchNextIfNearEnd();
       },
     );
+  }
 
-    // User listen time updates every 60 seconds
-    _userStatsTimer = Timer.periodic(
-      const Duration(seconds: 60),
-      (_) => _safeUpdateUserListenTime(),
+  /// What the player is doing right now, or null before it has a position.
+  PlaybackSample? _sample() {
+    final episodeId = _currentEpisodeId;
+    final userId = _currentUserId;
+    final state = _audioPlayerService.playPosition?.valueOrNull;
+    if (episodeId == null || userId == null || state == null) return null;
+    return PlaybackSample(
+      episodeId: episodeId,
+      userId: userId,
+      isYoutube: _isYoutube,
+      position: state.position.inMilliseconds / 1000.0,
+      duration: state.length.inSeconds > 0 ? state.length.inMilliseconds / 1000.0 : (_currentEpisodeDuration ?? 0).toDouble(),
+      playing: _audible,
+      rate: _audioPlayerService.playbackSpeed?.valueOrNull ?? 1.0,
+      downloaded: _audioPlayerService.nowPlaying?.downloadState == DownloadState.downloaded,
     );
   }
 
-  /// Safely update episode position without affecting playback
-  void _safeUpdateEpisodePosition() async {
-    // If already syncing, mark that we have a pending sync and return
-    // The current sync will check this flag when done and re-sync with latest position
-    if (_isSyncingPosition) {
-      _hasPendingPositionSync = true;
-      log.fine('Position sync in progress - marked for re-sync with latest position');
+  /// Look at the player and queue whatever progress there is to report:
+  /// every 30s while playing, and at once on a pause or a seek. Runs on each
+  /// position event and each change between playing and not.
+  void _observe() {
+    final sample = _sample();
+    if (sample == null) return;
+    final now = DateTime.now();
+
+    final awaited = _awaitedStart;
+    if (awaited != null) {
+      if (!_audible) return;
+      _audibleSince ??= now;
+      final arrived = (sample.position - awaited).abs() <= 5;
+      // A start that never reaches its position (the file is shorter, the
+      // stream can't seek) is followed from wherever it is actually playing.
+      if (!arrived && now.difference(_audibleSince!) < const Duration(seconds: 10)) return;
+      _awaitedStart = null;
+      _tracker.begin(sample, now);
       return;
     }
-
-    _isSyncingPosition = true;
-    try {
-      await _updateEpisodePosition();
-
-      // Check if another sync was requested while we were syncing
-      if (_hasPendingPositionSync) {
-        _hasPendingPositionSync = false;
-        log.fine('Re-syncing with latest position after pending request');
-        await _updateEpisodePosition(); // Sync again with the LATEST position
-      }
-    } catch (e) {
-      log.warning('Periodic sync completely failed but playback continues: $e');
-      // Completely isolate any network failures from affecting playback
-    } finally {
-      _isSyncingPosition = false;
+    if (!_tracker.isTracking) return;
+    for (final update in _tracker.observe(sample, now)) {
+      unawaited(_queueProgress(update));
     }
   }
 
-  /// Update episode position on server
-  Future<void> _updateEpisodePosition() async {
-    // Updating episode position
-    if (_currentEpisodeId == null || _currentUserId == null) {
-      log.warning('Skipping scheduled sync - missing episode ID ($_currentEpisodeId) or user ID ($_currentUserId)');
-      return;
-    }
-
-    try {
-      final positionState = _audioPlayerService.playPosition?.value;
-      if (positionState == null) return;
-
-      final currentPosition = positionState.position.inSeconds.toDouble();
-      
-      // Only update if position has changed by more than 2 seconds (more responsive)
-      if ((currentPosition - _lastRecordedPosition).abs() > 2) {
-        await _recordPosition(_currentEpisodeId!, _currentUserId!, currentPosition);
-        _lastRecordedPosition = currentPosition;
-      }
-    } catch (e) {
-      log.warning('Failed to update episode position: $e');
-    }
+  /// Report where the tracked episode was left and stop following it.
+  Future<void> _endTracking() async {
+    _awaitedStart = null;
+    final update = _tracker.leave(DateTime.now());
+    _tracker.reset();
+    if (update != null) await _queueProgress(update);
   }
 
-  /// Safely update user listen time without affecting playback
-  void _safeUpdateUserListenTime() async {
-    try {
-      await _updateUserListenTime();
-    } catch (e) {
-      log.warning('User stats sync completely failed but playback continues: $e');
-      // Completely isolate any network failures from affecting playback
-    }
-  }
-
-  /// Update user listen time statistics
-  Future<void> _updateUserListenTime() async {
-    if (_currentUserId == null) return;
-
-    try {
-      await _pinepodsService.incrementListenTime(_currentUserId!);
-      // User listen time updated
-    } catch (e) {
-      log.warning('Failed to update user listen time: $e');
-    }
-  }
-
-  /// Sync current position to server immediately (for pause/stop events)
+  /// Save the current position right away (pause, stop, going to the
+  /// background), instead of waiting for the next periodic report.
   Future<void> syncCurrentPositionToServer() async {
-    // Syncing current position to server
-    
-    if (_currentEpisodeId == null || _currentUserId == null) {
-      log.warning('Cannot sync - missing episode ID ($_currentEpisodeId) or user ID ($_currentUserId)');
-      return;
-    }
-
-    try {
-      final positionState = _audioPlayerService.playPosition?.value;
-      if (positionState == null) {
-        log.warning('Cannot sync - positionState is null');
-        return;
-      }
-
-      final currentPosition = positionState.position.inSeconds.toDouble();
-
-      log.info('Syncing position to server: ${currentPosition}s for episode $_currentEpisodeId');
-
-      await _recordPosition(_currentEpisodeId!, _currentUserId!, currentPosition);
-
-      _lastRecordedPosition = currentPosition;
-      log.info('Successfully synced position (queued if offline): ${currentPosition}s');
-    } catch (e) {
-      log.warning('Failed to sync position to server: $e');
-      log.warning('Stack trace: ${StackTrace.current}');
-    }
+    _observe();
+    final update = _tracker.leave(DateTime.now());
+    if (update != null) await _queueProgress(update);
   }
 
   /// Get server position for current episode
@@ -585,21 +782,45 @@ class PinepodsAudioService {
     }
   }
 
-  /// Record listen duration when episode ends or is stopped
-  Future<void> recordListenDuration(double listenDuration) async {
-    if (_currentEpisodeId == null || _currentUserId == null) return;
-
-    try {
-      await _pinepodsService.recordListenDuration(
-        _currentEpisodeId!,
-        _currentUserId!,
-        listenDuration,
-        _isYoutube,
-      );
-      log.info('Recorded listen duration: ${listenDuration}s');
-    } catch (e) {
-      log.warning('Failed to record listen duration: $e');
+  /// Record that the episode just played to its end (the server marks it
+  /// completed and drops it from the queue). Returns false when there is no
+  /// tracked episode or no server credentials.
+  bool markCurrentEpisodeCompleted() {
+    final episodeId = _currentEpisodeId;
+    final userId = _currentUserId;
+    if (episodeId == null || userId == null) {
+      log.warning('Cannot mark completed - missing episode/user id');
+      return false;
     }
+
+    // Ensure the shared service has credentials (it may have been used by
+    // other screens since playback started).
+    final settings = _settingsBloc.currentSettings;
+    if (settings.pinepodsServer == null || settings.pinepodsApiKey == null) {
+      log.warning('Cannot mark completed - missing server credentials');
+      return false;
+    }
+    _pinepodsService.setCredentials(
+      settings.pinepodsServer!,
+      settings.pinepodsApiKey!,
+    );
+
+    _completedEpisodes.add((episodeId: episodeId, isYoutube: _isYoutube));
+    // Through the outbox with the positions, so it arrives in order and
+    // survives being offline.
+    final now = DateTime.now();
+    _awaitedStart = null;
+    final update = _tracker.finish(now) ??
+        ProgressUpdate(
+          episodeId: episodeId,
+          userId: userId,
+          isYoutube: _isYoutube,
+          position: (_currentEpisodeDuration ?? 0).toDouble(),
+          at: now,
+          finished: true,
+        );
+    unawaited(_queueProgress(update));
+    return true;
   }
 
   /// Handle natural end-of-episode: advance to the next thing to play.
@@ -610,138 +831,125 @@ class PinepodsAudioService {
   ///   2. Per-podcast auto-play-next (next episode of the same podcast)
   ///   3. Server-side queue (next queued episode)
   ///
+  /// The next episode is normally worked out shortly before the end (see
+  /// [prefetchNextIfNearEnd]), so the advance doesn't wait on those lookups.
+  ///
   /// Returns `true` if a next episode was started, `false` if there was nothing
   /// to play (so the caller can stop playback / hide the player). Every network
   /// call is guarded so a transient failure never leaves playback wedged.
   Future<bool> handleEpisodeCompleted() async {
     final episodeId = _currentEpisodeId;
     final userId = _currentUserId;
-    if (episodeId == null || userId == null) {
-      log.warning('Cannot advance on completion - missing episode/user id');
+    if (!markCurrentEpisodeCompleted() || episodeId == null || userId == null) {
       return false;
     }
 
-    // Ensure the shared service has credentials (it may have been used by
-    // other screens since playback started).
-    final settings = _settingsBloc.currentSettings;
-    if (settings.pinepodsServer == null || settings.pinepodsApiKey == null) {
-      log.warning('Cannot advance on completion - missing server credentials');
+    final prefetch = _prefetch;
+    _prefetch = null;
+    final fresh = prefetch != null &&
+        prefetch.episodeId == episodeId &&
+        DateTime.now().difference(prefetch.at) < const Duration(minutes: 5);
+    final next = await (fresh ? prefetch.next : _resolveNext(episodeId, userId));
+
+    if (next == null) {
+      log.info('Nothing left to play - stopping playback');
       return false;
     }
-    _pinepodsService.setCredentials(
-      settings.pinepodsServer!,
-      settings.pinepodsApiKey!,
-    );
+    // Picked before the user turned off playing the queue automatically.
+    if (next.fromQueue && !_settingsBloc.currentSettings.autoPlayQueue) {
+      log.info('Not starting the next queued episode: queue auto-play is off');
+      return false;
+    }
 
-    // Mark the finished episode completed on the server. On natural completion
-    // nothing else records the final state (periodic sync can be up to 15s
-    // stale), so do it explicitly to keep history/queue correct. Fire-and-forget
-    // — it doesn't influence which episode plays next, so don't make the user
-    // wait on it before playback resumes.
-    unawaited(
-      _pinepodsService.markEpisodeCompleted(episodeId, userId, _isYoutube).catchError((e) {
-        log.fine('Could not mark episode completed (continuing): $e');
-        return false;
-      }),
-    );
+    try {
+      log.info('Auto-advancing to ${next.episode.episodeTitle}');
+      await playPinepodsEpisode(
+        pinepodsEpisode: next.episode,
+        resume: false,
+        playlistId: next.playlistId,
+        // Auto-play-next episodes shouldn't be added to the queue.
+        skipQueue: next.skipQueue,
+      );
+      return true;
+    } catch (e) {
+      log.warning('Failed to start the next episode: $e');
+      return false;
+    }
+  }
 
+  /// The next episode decided ahead of the end of [episodeId], with when.
+  ({int episodeId, DateTime at, Future<_NextEpisode?> next})? _prefetch;
+
+  /// Once the playing episode is within [prefetchLead] of its end, work out
+  /// what plays next so completion can start it straight away.
+  static const prefetchLead = Duration(seconds: 90);
+
+  /// Auto-play next was switched for [podcastId]: forget a next episode
+  /// already picked for the playing episode of that podcast.
+  void autoPlayNextChanged(int podcastId) {
+    if (_currentPodcastId != podcastId) return;
+    _prefetch = null;
+  }
+
+  @visibleForTesting
+  void prefetchNextIfNearEnd() {
+    final episodeId = _currentEpisodeId;
+    final userId = _currentUserId;
+    if (episodeId == null || userId == null || _prefetch?.episodeId == episodeId) return;
+    final position = _audioPlayerService.playPosition?.valueOrNull;
+    if (position == null || position.length <= Duration.zero) return;
+    if (position.length - position.position > prefetchLead) return;
+
+    log.fine('Resolving the episode after $episodeId ahead of its end');
+    _prefetch = (episodeId: episodeId, at: DateTime.now(), next: _resolveNext(episodeId, userId));
+  }
+
+  /// What plays after [episodeId]: playlist, then auto-play-next, then queue.
+  Future<_NextEpisode?> _resolveNext(int episodeId, int userId) async {
     // PRIORITY 1: Playlist continuation.
     final playlistId = _currentPlaylistId;
     if (playlistId != null) {
       try {
-        final next = await _pinepodsService.getNextPlaylistEpisode(
-          episodeId,
-          playlistId,
-          userId,
-        );
-        if (next != null) {
-          log.info('Auto-advancing to next playlist episode: ${next.episodeTitle}');
-          await playPinepodsEpisode(
-            pinepodsEpisode: next,
-            resume: false,
-            playlistId: playlistId,
-          );
-          return true;
-        }
-        // Playlist exhausted - clear the context and fall through.
-        log.info('Playlist exhausted, clearing playlist context');
-        _currentPlaylistId = null;
+        final next = await _pinepodsService.getNextPlaylistEpisode(episodeId, playlistId, userId);
+        if (next != null) return (episode: next, playlistId: playlistId, skipQueue: false, fromQueue: false);
+        log.info('Playlist exhausted, continuing outside it');
       } catch (e) {
         log.fine('Could not get next playlist episode (continuing): $e');
       }
     }
 
-    // PRIORITY 2: Per-podcast auto-play-next.
+    // PRIORITY 2: Per-podcast auto-play-next. Uses what was learned when the
+    // episode started where possible.
     try {
-      final podcastId = await _pinepodsService.getPodcastIdFromEpisode(
-        episodeId,
-        userId,
-        _isYoutube,
-      );
-      final autoPlayNext = await _pinepodsService.getAutoPlayNextStatus(
-        podcastId,
-        userId,
-      );
+      // Asked again rather than reusing the value from when the episode started:
+      // auto-play next is often switched on while the episode is already playing.
+      final podcastId = _currentPodcastId ?? await _pinepodsService.getPodcastIdFromEpisode(episodeId, userId, _isYoutube);
+      final autoPlayNext = await _pinepodsService.getAutoPlayNextStatus(podcastId, userId);
       if (autoPlayNext) {
         final next = await _pinepodsService.getNextPodcastEpisode(episodeId, userId);
-        if (next != null) {
-          log.info('Auto-play-next enabled, playing next podcast episode: ${next.episodeTitle}');
-          await playPinepodsEpisode(
-            pinepodsEpisode: next,
-            resume: false,
-            // Auto-play-next episodes shouldn't be added to the queue.
-            skipQueue: true,
-          );
-          return true;
-        }
+        if (next != null) return (episode: next, playlistId: null, skipQueue: true, fromQueue: false);
         log.info('No next episode found in podcast, falling through to queue');
       }
     } catch (e) {
       log.fine('Could not evaluate auto-play-next (continuing): $e');
     }
 
-    // PRIORITY 3: Server-side queue.
+    // PRIORITY 3: Server-side queue. The backend returns it ORDER BY
+    // queueposition ASC, so the first entry that isn't the finishing episode
+    // (and isn't already completed) is next. Skipped when the user turned off
+    // playing the queue automatically.
+    if (!_settingsBloc.currentSettings.autoPlayQueue) return null;
     try {
       final queued = await _pinepodsService.getQueuedEpisodes(userId);
-      log.info('Found ${queued.length} episodes in queue');
-
-      // Backend returns episodes ORDER BY queueposition ASC, so the first entry
-      // that isn't the just-finished episode (and isn't already completed) is
-      // next. Pick it locally so we don't need a second round-trip.
-      PinepodsEpisode? next;
       for (final ep in queued) {
         if (ep.episodeId != episodeId && !ep.completed) {
-          next = ep;
-          break;
+          return (episode: ep, playlistId: null, skipQueue: false, fromQueue: true);
         }
       }
-
-      // Drop the finished episode and any completed leftovers from the queue in
-      // the background so we don't block playback of the next episode on these
-      // round-trips.
-      for (final ep in queued) {
-        if (ep.episodeId == episodeId || ep.completed) {
-          unawaited(
-            _pinepodsService.removeQueuedEpisode(ep.episodeId, userId, ep.isYoutube).catchError((e) {
-              log.fine('Could not remove queued episode ${ep.episodeId}: $e');
-              return false;
-            }),
-          );
-        }
-      }
-
-      if (next == null) {
-        log.info('Queue empty after cleanup - stopping playback');
-        return false;
-      }
-
-      log.info('Auto-advancing to next queued episode: ${next.episodeTitle}');
-      await playPinepodsEpisode(pinepodsEpisode: next, resume: false);
-      return true;
     } catch (e) {
-      log.warning('Failed to advance from queue on completion: $e');
-      return false;
+      log.warning('Could not read the queue for the next episode: $e');
     }
+    return null;
   }
 
   /// Correct the server's stored episode duration to the real decoded length.
@@ -787,6 +995,7 @@ class PinepodsAudioService {
   /// Handle pause event - sync position to server
   Future<void> onPause() async {
     _isPlaying = false;
+    _audible = false;
     // Best-effort: let other devices see the pause promptly.
     _reportNowPlaying(playingOverride: false);
     try {
@@ -809,12 +1018,9 @@ class PinepodsAudioService {
     _onStopCallback?.call();
   }
 
-  /// Stop periodic updates
-  void _stopPeriodicUpdates() {
-    _episodeUpdateTimer?.cancel();
-    _userStatsTimer?.cancel();
-    _episodeUpdateTimer = null;
-    _userStatsTimer = null;
+  void _stopHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
   }
 
   /// Convert PinepodsEpisode to Episode for the audio player
@@ -884,6 +1090,8 @@ class PinepodsAudioService {
               group: personData['group'] ?? '',
               image: personData['img'],
               link: personData['href'],
+              // Servers with the people endpoints send the person id (0 = unknown).
+              personId: (personData['id'] as int?) ?? 0,
             );
           }).toList();
           
@@ -981,12 +1189,17 @@ class PinepodsAudioService {
 
   /// Clean up resources
   void dispose() {
-    _stopPeriodicUpdates();
+    _stopHeartbeat();
     _playingStateSub?.cancel();
     _playingStateSub = null;
+    _positionSub?.cancel();
+    _positionSub = null;
+    _tracker.reset();
+    _awaitedStart = null;
     _currentEpisodeId = null;
     _currentUserId = null;
     _currentPlaylistId = null;
+    _currentPodcastId = null;
     _currentEpisodeDuration = null;
     _currentTitle = null;
     _currentArtwork = null;

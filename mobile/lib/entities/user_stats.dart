@@ -1,3 +1,5 @@
+import 'package:pinepods_mobile/l10n/L.dart';
+
 class UserStats {
   final String userCreated;
   final int podcastsPlayed;
@@ -7,6 +9,11 @@ class UserStats {
   final int episodesDownloaded;
   final String gpodderUrl;
   final String podSyncType;
+  // Sent by newer servers only (null on older ones).
+  final bool? syncServerEnabled;
+  final String? syncServerUrl;
+  final String? syncTargetKind;
+  final String? syncTargetUrl;
 
   UserStats({
     required this.userCreated,
@@ -17,6 +24,10 @@ class UserStats {
     required this.episodesDownloaded,
     required this.gpodderUrl,
     required this.podSyncType,
+    this.syncServerEnabled,
+    this.syncServerUrl,
+    this.syncTargetKind,
+    this.syncTargetUrl,
   });
 
   factory UserStats.fromJson(Map<String, dynamic> json) {
@@ -29,6 +40,10 @@ class UserStats {
       episodesDownloaded: json['EpisodesDownloaded'] ?? 0,
       gpodderUrl: json['GpodderUrl'] ?? '',
       podSyncType: json['Pod_Sync_Type'] ?? '',
+      syncServerEnabled: json['SyncServerEnabled'] as bool?,
+      syncServerUrl: json['SyncServerUrl'] as String?,
+      syncTargetKind: json['SyncTargetKind'] as String?,
+      syncTargetUrl: json['SyncTargetUrl'] as String?,
     );
   }
 
@@ -42,22 +57,26 @@ class UserStats {
       'EpisodesDownloaded': episodesDownloaded,
       'GpodderUrl': gpodderUrl,
       'Pod_Sync_Type': podSyncType,
+      if (syncServerEnabled != null) 'SyncServerEnabled': syncServerEnabled,
+      if (syncServerUrl != null) 'SyncServerUrl': syncServerUrl,
+      if (syncTargetKind != null) 'SyncTargetKind': syncTargetKind,
+      if (syncTargetUrl != null) 'SyncTargetUrl': syncTargetUrl,
     };
   }
 
   // Format time listened from minutes to human readable
   String get formattedTimeListened {
-    if (timeListened <= 0) return '0 minutes';
+    if (timeListened <= 0) return L.current.minutes_count(0);
     
     final hours = timeListened ~/ 60;
     final minutes = timeListened % 60;
     
     if (hours == 0) {
-      return '$minutes minute${minutes != 1 ? 's' : ''}';
+      return L.current.minutes_count(minutes);
     } else if (minutes == 0) {
-      return '$hours hour${hours != 1 ? 's' : ''}';
+      return L.current.hours_count(hours);
     } else {
-      return '$hours hour${hours != 1 ? 's' : ''} $minutes minute${minutes != 1 ? 's' : ''}';
+      return L.current.hours_minutes(L.current.hours_count(hours), L.current.minutes_count(minutes));
     }
   }
 
@@ -71,21 +90,49 @@ class UserStats {
     }
   }
 
+  /// Whether any sync is set up.
+  bool get isSyncing {
+    if (syncServerEnabled != null) {
+      return syncServerEnabled! || syncTargetKind != null;
+    }
+    return podSyncType.toLowerCase() != 'none' && podSyncType.isNotEmpty;
+  }
+
+  /// URLs to show under the sync status. The PinePods server's URL is [serverUrl] (the address
+  /// this app uses) unless the server has a public URL configured.
+  List<String> syncUrls(String? serverUrl) {
+    if (syncServerEnabled == null) {
+      return gpodderUrl.isEmpty || gpodderUrl == 'http://localhost:8042' ? [] : [gpodderUrl];
+    }
+    return [
+      if (syncServerEnabled!) syncServerUrl ?? serverUrl ?? '',
+      ?syncTargetUrl,
+    ].where((u) => u.isNotEmpty).toList();
+  }
+
   // Get sync status description
   String get syncStatusDescription {
+    if (syncServerEnabled != null) {
+      final parts = [
+        if (syncServerEnabled!) L.current.sync_internal_gpodder,
+        if (syncTargetKind == 'nextcloud') 'Nextcloud', // i18n-ignore
+        if (syncTargetKind == 'gpodder') L.current.sync_external_gpodder,
+      ];
+      return parts.isEmpty ? L.current.not_syncing : parts.join(' + ');
+    }
     switch (podSyncType.toLowerCase()) {
       case 'none':
-        return 'Not Syncing';
+        return L.current.not_syncing;
       case 'gpodder':
         if (gpodderUrl == 'http://localhost:8042') {
-          return 'Internal gpodder';
+          return L.current.sync_internal_gpodder;
         } else {
-          return 'External gpodder';
+          return L.current.sync_external_gpodder;
         }
       case 'nextcloud':
-        return 'Nextcloud';
+        return 'Nextcloud'; // i18n-ignore
       default:
-        return 'Unknown sync type';
+        return L.current.unknown_sync_type;
     }
   }
 }
