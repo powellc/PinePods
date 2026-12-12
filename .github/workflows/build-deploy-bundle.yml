@@ -4,7 +4,6 @@ name: Build Deploy Bundle
 # role (secstate/homelab roles/pinepods_linux):
 #
 #   bin/pinepods-api          static musl Rust API
-#   bin/gpodder-api           static Go gpodder server
 #   web/                      Yew/Trunk web build
 #   translations/             runtime translation JSON
 #   startup/, database_functions/   migration runner and migrations
@@ -130,26 +129,11 @@ jobs:
       - name: Smoke test (offline OpenAPI dump)
         run: ./dist/pinepods-api --dump-openapi /tmp/openapi.json
 
-      - name: Go toolchain
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: gpodder-api/go.mod
-          cache-dependency-path: gpodder-api/go.sum
-
-      - name: gpodder-api is built
-        working-directory: gpodder-api
-        env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-        run: go build -ldflags="-s -w" -o ../dist/gpodder-api ./cmd/server/
-
       - name: API binaries artifact
         uses: actions/upload-artifact@v4
         with:
           name: api-${{ matrix.arch }}
-          path: |
-            dist/pinepods-api
-            dist/gpodder-api
+          path: dist/pinepods-api
           if-no-files-found: error
 
   bundle:
@@ -190,7 +174,6 @@ jobs:
           mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/translations" dist
 
           install -m 0755 artifacts/bin/pinepods-api "${STAGE}/bin/pinepods-api"
-          install -m 0755 artifacts/bin/gpodder-api "${STAGE}/bin/gpodder-api"
           cp -a artifacts/web/. "${STAGE}/web/"
           cp -a web/src/translations/. "${STAGE}/translations/"
           cp -a startup "${STAGE}/startup"
@@ -199,7 +182,6 @@ jobs:
           printf '%s\n' "${VERSION}" > "${STAGE}/VERSION"
 
           test -x "${STAGE}/bin/pinepods-api"
-          test -x "${STAGE}/bin/gpodder-api"
           test -f "${STAGE}/web/index.html"
           test -f "${STAGE}/startup/setup_database_new.py"
           test -f "${STAGE}/translations/en.json"
