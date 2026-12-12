@@ -10,8 +10,11 @@ name: Build Deploy Bundle
 #   startup/, database_functions/   migration runner and migrations
 #   VERSION
 #
-# Push a `bundle-v*` tag to publish the tarballs as GitHub release assets, or
-# run the workflow by hand. Manual runs only publish when `publish` is true.
+# Run the workflow from the Actions tab. It publishes the tarballs as GitHub
+# release assets when `publish` is true (the default).
+#
+# Do not trigger it from a git tag: build-android-flutter.yml runs on every
+# tag and would start (and fail) for a bundle-only tag.
 #
 # Releases created here must not trigger the Docker Hub workflow. A release
 # created with the workflow GITHUB_TOKEN does not start another workflow run,
@@ -20,9 +23,6 @@ permissions:
   contents: read
 
 on:
-  push:
-    tags:
-      - "bundle-v*"
   workflow_dispatch:
     inputs:
       version:
@@ -53,13 +53,9 @@ jobs:
         id: version
         env:
           VERSION_INPUT: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
-            VERSION="${REF_NAME#bundle-v}"
-          elif [ -n "${VERSION_INPUT}" ]; then
+          if [ -n "${VERSION_INPUT}" ]; then
             VERSION="${VERSION_INPUT}"
           else
             VERSION=$(grep -m1 '^version' rust-api/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
@@ -222,9 +218,7 @@ jobs:
   release:
     name: Publish release
     needs: [prepare, bundle]
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    if: inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
