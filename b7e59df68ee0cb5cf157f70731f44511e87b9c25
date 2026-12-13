@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "commit_sha": "b7e59df68ee0cb5cf157f70731f44511e87b9c25",
+  "message": "Keep each notification platform's enable flag when switching tabs",
+  "prompt": "webhooks don't seem to be firing after the upstream update. (triage found both UserNotificationSettings rows disabled) ... Can you fix the tab click resetting the enable toggle?",
+  "reasoning": "## What\nThe notifications page kept one `enabled` bool for all three platform tabs. Each tab's onclick reset it from `notification_info`, a snapshot taken at load time, so clicking a tab discarded an unsaved toggle change and the next Save wrote `enabled=false`.\n\n## Decisions\n- Replace the single bool with `enabled_by_platform: HashMap<String,bool>`; the toggle edits only the selected platform's entry.\n- Tab handlers now only set `platform`; a tab click performs no enable write.\n- The load effect seeds all three flags from the fetched rows (missing row = disabled), and the auto-switch to the enabled platform keeps working because the flag is already true.\n- Save writes `enabled_by_platform[selected]`, so the toggle always matches what Save persists.\n- Drop the now write-only `notification_info` state and its import.\n\n## Verification\n- cargo check --target wasm32-unknown-unknown (rustup 1.100.1, system rustc 1.95 is below the crate's rust-version 1.99): clean, no warnings from the edited file.\n- Visual proof not obtained: no trunk/wasm-pack here and the settings page needs an authenticated session. The fix is state-only; the diff shows tabs no longer write the flag.",
+  "test_output": "$ cargo check --target wasm32-unknown-unknown\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 17s\n    (44 warnings, all in other files)\n",
+  "agent": "omp",
+  "author": "Colin Powell <colin@unbl.ink>",
+  "timestamp": "2026-12-12T21:42:43.444721-05:00",
+  "diff_stat": ".../components/setting_components/notifications.rs | 122 +++++++++------------\n 1 file changed, 49 insertions(+), 73 deletions(-)"
+}
