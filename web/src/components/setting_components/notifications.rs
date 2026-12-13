@@ -1,10 +1,12 @@
 // notifications.rs
+use std::collections::HashMap;
+
 use crate::components::context::{AppState, NotificationState};
 use crate::components::gen_funcs::format_error_message;
 use crate::requests::setting_reqs::{
     call_get_notification_preferences, call_get_notification_settings, call_test_notification,
     call_update_notification_preferences, call_update_notification_settings,
-    NotificationPreferences, NotificationSettings, NotificationSettingsResponse,
+    NotificationPreferences, NotificationSettings,
 };
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
@@ -47,7 +49,14 @@ pub fn notification_settings() -> Html {
 
     // Form states
     let platform = use_state(|| "ntfy".to_string());
-    let enabled = use_state(|| false);
+    // One enable flag per platform. The toggle edits only the selected
+    // platform's entry, so switching tabs never discards an unsaved change.
+    let enabled_by_platform = use_state(|| {
+        ["ntfy", "gotify", "http"]
+            .iter()
+            .map(|name| (name.to_string(), false))
+            .collect::<HashMap<String, bool>>()
+    });
     // Category toggles (user-level). Defaults match the server: both enabled.
     let notify_new_content = use_state(|| true);
     let notify_playback = use_state(|| true);
@@ -62,9 +71,6 @@ pub fn notification_settings() -> Html {
     let http_token = use_state(|| "".to_string());
     let http_method = use_state(|| "POST".to_string());
 
-    // Add state for notification info
-    let notification_info: UseStateHandle<Option<NotificationSettingsResponse>> =
-        use_state(|| None);
     let update_trigger = use_state(|| false);
 
     // Success/error states
@@ -96,7 +102,7 @@ pub fn notification_settings() -> Html {
         let update_trigger = update_trigger.clone(); // Add this
 
         let platform = platform.clone();
-        let enabled = enabled.clone();
+        let enabled_by_platform = enabled_by_platform.clone();
         let ntfy_topic = ntfy_topic.clone();
         let ntfy_server = ntfy_server.clone();
         let ntfy_username = ntfy_username.clone();
@@ -110,7 +116,6 @@ pub fn notification_settings() -> Html {
         let notify_new_content = notify_new_content.clone();
         let notify_playback = notify_playback.clone();
         let _dispatch = _dispatch.clone();
-        let notification_info = notification_info.clone();
 
         use_effect_with(
             (api_key.clone(), server_name.clone(), update_trigger.clone()), // Add update_trigger here
@@ -126,43 +131,27 @@ pub fn notification_settings() -> Html {
                         )
                         .await
                         {
-                            // In the effect where settings are fetched, modify this part:
                             Ok(settings_response) => {
-                                // Set the notification_info state
-                                notification_info.set(Some(settings_response.clone()));
-
                                 // Find all platform settings
                                 let ntfy_setting = settings_response.settings.iter().find(|s| s.platform == "ntfy");
                                 let gotify_setting = settings_response.settings.iter().find(|s| s.platform == "gotify");
                                 let http_setting = settings_response.settings.iter().find(|s| s.platform == "http");
 
-                                // Get the currently selected platform
-                                let current_platform = (*platform).clone();
-
-                                // Update enabled state based on the currently selected platform
-                                match current_platform.as_str() {
-                                    "http" => {
-                                        if let Some(http) = http_setting {
-                                            enabled.set(http.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
-                                    "gotify" => {
-                                        if let Some(gotify) = gotify_setting {
-                                            enabled.set(gotify.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(ntfy) = ntfy_setting {
-                                            enabled.set(ntfy.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
+                                // Refresh every platform's flag from the server.
+                                // A platform without a saved row starts disabled.
+                                let mut flags: HashMap<String, bool> = (*enabled_by_platform).clone();
+                                for flag_platform in ["ntfy", "gotify", "http"] {
+                                    flags.insert(
+                                        flag_platform.to_string(),
+                                        settings_response
+                                            .settings
+                                            .iter()
+                                            .find(|s| s.platform == flag_platform)
+                                            .map(|s| s.enabled)
+                                            .unwrap_or(false),
+                                    );
                                 }
+                                enabled_by_platform.set(flags);
 
                                 // Populate ntfy fields if ntfy setting exists
                                 if let Some(ntfy) = ntfy_setting {
@@ -226,7 +215,6 @@ pub fn notification_settings() -> Html {
                                         })
                                     {
                                         platform.set((*active).to_string());
-                                        enabled.set(true);
                                     }
                                 }
 
@@ -267,7 +255,7 @@ pub fn notification_settings() -> Html {
     let submit_user = user_id.clone();
     let on_submit = {
         let platform = platform.clone();
-        let enabled = enabled.clone();
+        let enabled_by_platform = enabled_by_platform.clone();
         let ntfy_topic = ntfy_topic.clone();
         let ntfy_server = ntfy_server.clone();
         let ntfy_username = ntfy_username.clone();
@@ -301,9 +289,14 @@ pub fn notification_settings() -> Html {
 
             e.prevent_default();
 
+            let enabled = enabled_by_platform
+                .get((*platform).as_str())
+                .copied()
+                .unwrap_or(false);
+
             let settings = NotificationSettings {
                 platform: (*platform).clone(),
-                enabled: *enabled,
+                enabled,
                 ntfy_topic: Some((*ntfy_topic).clone()),
                 ntfy_server_url: Some((*ntfy_server).clone()),
                 ntfy_username: Some((*ntfy_username).clone()),
@@ -413,6 +406,12 @@ pub fn notification_settings() -> Html {
         })
     };
 
+    // The selected platform's own enable flag, edited by the toggle below.
+    let platform_enabled = enabled_by_platform
+        .get((*platform).as_str())
+        .copied()
+        .unwrap_or(false);
+
     html! {
         <form onsubmit={on_submit}>
             <div class="settings-section-subhead">{&i18n_notification_types}</div>
@@ -466,17 +465,8 @@ pub fn notification_settings() -> Html {
                             class={if *platform == "ntfy" { "notification-platform-tab active" } else { "notification-platform-tab" }}
                             onclick={
                                 let platform = platform.clone();
-                                let enabled = enabled.clone();
-                                let notification_info = notification_info.clone();
                                 Callback::from(move |_| {
                                     platform.set("ntfy".to_string());
-                                    if let Some(info) = &*notification_info {
-                                        if let Some(ntfy) = info.settings.iter().find(|s| s.platform == "ntfy") {
-                                            enabled.set(ntfy.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
                                 })
                             }
                         >{"ntfy"}</button>
@@ -485,17 +475,8 @@ pub fn notification_settings() -> Html {
                             class={if *platform == "gotify" { "notification-platform-tab active" } else { "notification-platform-tab" }}
                             onclick={
                                 let platform = platform.clone();
-                                let enabled = enabled.clone();
-                                let notification_info = notification_info.clone();
                                 Callback::from(move |_| {
                                     platform.set("gotify".to_string());
-                                    if let Some(info) = &*notification_info {
-                                        if let Some(gotify) = info.settings.iter().find(|s| s.platform == "gotify") {
-                                            enabled.set(gotify.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
                                 })
                             }
                         >{ &i18n_gotify }</button>
@@ -504,17 +485,8 @@ pub fn notification_settings() -> Html {
                             class={if *platform == "http" { "notification-platform-tab active" } else { "notification-platform-tab" }}
                             onclick={
                                 let platform = platform.clone();
-                                let enabled = enabled.clone();
-                                let notification_info = notification_info.clone();
                                 Callback::from(move |_| {
                                     platform.set("http".to_string());
-                                    if let Some(info) = &*notification_info {
-                                        if let Some(http) = info.settings.iter().find(|s| s.platform == "http") {
-                                            enabled.set(http.enabled);
-                                        } else {
-                                            enabled.set(false);
-                                        }
-                                    }
                                 })
                             }
                         >{"HTTP"}</button>
@@ -528,11 +500,15 @@ pub fn notification_settings() -> Html {
                     <label class="toggle">
                         <input
                             type="checkbox"
-                            checked={*enabled}
-                            onchange={let enabled = enabled.clone(); Callback::from(move |e: Event| {
-                                let target: HtmlInputElement = e.target_unchecked_into();
-                                enabled.set(target.checked());
-                            })}
+                            checked={platform_enabled}
+                            onchange={let enabled_by_platform = enabled_by_platform.clone();
+                                let platform_key = (*platform).clone();
+                                Callback::from(move |e: Event| {
+                                    let target: HtmlInputElement = e.target_unchecked_into();
+                                    let mut flags = (*enabled_by_platform).clone();
+                                    flags.insert(platform_key.clone(), target.checked());
+                                    enabled_by_platform.set(flags);
+                                })}
                         />
                         <span class="toggle-track"><span class="toggle-thumb"></span></span>
                     </label>
@@ -746,7 +722,7 @@ pub fn notification_settings() -> Html {
                         <i class="ph ph-floppy-disk"></i>
                         {&i18n_save_settings}
                     </button>
-                    if *enabled {
+                    if platform_enabled {
                         <button
                             type="button"
                             onclick={on_test_notification.clone()}
